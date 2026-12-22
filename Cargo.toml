@@ -1,0 +1,35 @@
+[package]
+name = "rustyslide"
+version = "0.1.0"
+edition = "2024"
+authors = ["aufkrawall"]
+description = "Tray brightness slider for SDR and HDR monitors on Windows 11"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "81b29cf922b81c9cfa07af142719eaece0c7f59e", default-features = false, features = ["full-runtime", "cpu-boot", "desktop-shell", "text-system"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Pixel loops (CPU painter, text raster, layout) need speed more than size.
+[profile.release.package.rune-paint]
+opt-level = 3
+[profile.release.package.rune-cpu-boot]
+opt-level = 3

@@ -1,0 +1,124 @@
+//! The few Win32 calls Rune does not cover.
+
+use std::mem::{size_of, transmute};
+use std::ptr::{null, null_mut};
+
+use rune::raw_window_handle::{RawWindowHandle, WindowHandle};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
+    GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SM_CXSMICON};
+use windows_sys::w;
+
+pub fn set_dpi_aware() {
+    // SAFETY: a documented constant; failing (already set) is harmless.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// False when another copy already runs. The mutex is left to process exit to release.
+pub fn claim_single_instance() -> bool {
+    // SAFETY: a constant NUL-terminated name; the last error is read right after.
+    unsafe {
+        let handle = CreateMutexW(null(), 0, w!("Local\\rustyslide-single-instance"));
+        !handle.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+/// Lets native context menus follow the light/dark app setting. Windows only exposes this through
+/// `uxtheme.dll` ordinals (135 `SetPreferredAppMode`, 136 `FlushMenuThemes`).
+pub fn follow_theme_in_menus() {
+    // SAFETY: system DLL by constant name; the ordinals have had these signatures since 1903.
+    unsafe {
+        let uxtheme = LoadLibraryExW(w!("uxtheme.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if uxtheme.is_null() {
+            return;
+        }
+        if let Some(set_mode) = GetProcAddress(uxtheme, 135 as *const u8) {
+            let set_mode: unsafe extern "system" fn(i32) -> i32 = transmute(set_mode);
+            set_mode(1); // AllowDark
+        }
+        if let Some(flush) = GetProcAddress(uxtheme, 136 as *const u8) {
+            let flush: unsafe extern "system" fn() = transmute(flush);
+            flush();
+        }
+    }
+}
+
+/// The taskbar's theme, which is a separate setting from the app theme.
+pub fn taskbar_is_dark() -> bool {
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    // SAFETY: `size` is the size of `value`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    status != 0 || value == 0
+}
+
+pub fn tray_icon_size() -> u32 {
+    // SAFETY: plain value queries.
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.max(16) as u32
+}
+
+/// Physical top-left for a popup of `size` logical points: just above the taskbar on the monitor
+/// under the cursor, centred on the cursor (which is on the tray icon) as far as the screen allows.
+pub fn popup_position(size: (f32, f32)) -> (i32, i32) {
+    const GAP: f32 = 12.0;
+    let mut cursor = POINT { x: 0, y: 0 };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mut dpi, mut dpi_y) = (96, 96);
+    // SAFETY: plain out-parameters.
+    unsafe {
+        GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+    }
+    let scale = dpi as f32 / 96.0;
+    let px = |v: f32| (v * scale).round() as i32;
+    let (width, height, gap) = (px(size.0), px(size.1), px(GAP));
+    let work = info.rcWork;
+    let x = (cursor.x - width / 2)
+        .min(work.right - width - gap)
+        .max(work.left + gap);
+    (x, work.bottom - height - gap)
+}
+
+pub fn round_corners(window: WindowHandle<'_>) {
+    let RawWindowHandle::Win32(handle) = window.as_raw() else {
+        return;
+    };
+    let preference = DWMWCP_ROUND;
+    // SAFETY: a live window handle and an attribute of the stated size.
+    unsafe {
+        DwmSetWindowAttribute(
+            handle.hwnd.get() as HWND,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const preference).cast(),
+            size_of_val(&preference) as u32,
+        )
+    };
+}
