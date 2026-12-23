@@ -20,7 +20,10 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
     GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SM_CXSMICON};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GWL_STYLE, GetCursorPos, GetWindowLongW, SM_CXSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_SYSMENU,
+};
 use windows_sys::w;
 
 pub fn set_dpi_aware() {
@@ -107,15 +110,23 @@ pub fn popup_position(size: (f32, f32)) -> (i32, i32) {
     (x, work.bottom - height - gap)
 }
 
-pub fn round_corners(window: WindowHandle<'_>) {
+/// Rounds the popup's corners and takes away its system menu. Rune's borderless windows keep the
+/// native caption styles, and with `WS_SYSMENU` Windows now and then paints a red close button into
+/// the popup as it opens. Rune leaves the style alone when it only shows or hides the window.
+pub fn style_popup(window: WindowHandle<'_>) {
     let RawWindowHandle::Win32(handle) = window.as_raw() else {
         return;
     };
+    let hwnd = handle.hwnd.get() as HWND;
     let preference = DWMWCP_ROUND;
     // SAFETY: a live window handle and an attribute of the stated size.
     unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_SYSMENU as i32));
+        let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, flags);
         DwmSetWindowAttribute(
-            handle.hwnd.get() as HWND,
+            hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             (&raw const preference).cast(),
             size_of_val(&preference) as u32,

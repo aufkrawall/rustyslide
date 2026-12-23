@@ -56,7 +56,7 @@ fn main() {
                 .windows(|w| w.tool_window(true).undecorated_shadow(true)),
         )
         .on_window(|window| {
-            let _ = window.with_raw_handle(win::round_corners);
+            let _ = window.with_raw_handle(win::style_popup);
         })
         .on_window_focus(|event| {
             if !event.focused() {
