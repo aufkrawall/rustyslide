@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 authors = ["aufkrawall"]
 description = "Tray brightness slider for SDR and HDR monitors on Windows 11"
+license = "MIT"
+repository = "https://github.com/aufkrawall/rustyslide"
 publish = false
 
 [dependencies]
@@ -20,6 +22,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+winresource = "0.1"
 
 # Offscreen rendering for `examples/shot.rs`; not part of the app.
 [dev-dependencies]
