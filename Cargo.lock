@@ -112,6 +112,7 @@ dependencies = [
  "rune-core",
  "rune-cpu-boot",
  "rune-devtools",
+ "rune-edit",
  "rune-el",
  "rune-gpu",
  "rune-host",
@@ -153,6 +154,7 @@ dependencies = [
  "js-sys",
  "libc",
  "rune-alloc",
+ "rune-json",
  "rune-motion",
  "rune-time",
  "rune-win32",
@@ -193,6 +195,7 @@ dependencies = [
  "rune-image",
  "rune-json",
  "rune-motion",
+ "rune-preview",
  "rune-runtime",
  "rune-runtime-a11y",
  "rune-runtime-paint",
@@ -204,12 +207,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-edit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719eaece0c7f59e#81b29cf922b81c9cfa07af142719eaece0c7f59e"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-json",
+ "rune-text-types",
+]
+
+[[package]]
 name = "rune-el"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719eaece0c7f59e#81b29cf922b81c9cfa07af142719eaece0c7f59e"
 dependencies = [
  "procwatch",
  "rune-core",
+ "rune-edit",
  "rune-image",
  "rune-json",
  "rune-layout",
@@ -345,6 +360,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-preview"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719eaece0c7f59e#81b29cf922b81c9cfa07af142719eaece0c7f59e"
+dependencies = [
+ "libc",
+ "rune-json",
+]
+
+[[package]]
 name = "rune-render-core"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719eaece0c7f59e#81b29cf922b81c9cfa07af142719eaece0c7f59e"
@@ -391,6 +415,7 @@ dependencies = [
  "bytemuck",
  "procwatch",
  "rune-core",
+ "rune-edit",
  "rune-el",
  "rune-image",
  "rune-json",
@@ -426,6 +451,7 @@ dependencies = [
  "bytemuck",
  "procwatch",
  "rune-core",
+ "rune-edit",
  "rune-el",
  "rune-image",
  "rune-layout",
@@ -598,6 +624,7 @@ source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719
 dependencies = [
  "rune-core",
  "rune-deflate",
+ "rune-json",
  "rune-motion",
  "rune-shape",
 ]

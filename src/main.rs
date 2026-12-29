@@ -36,6 +36,11 @@ pub fn hide_popup() {
     }
 }
 
+pub fn turn_off_displays() {
+    hide_popup();
+    win::turn_off_displays();
+}
+
 fn main() {
     if !win::claim_single_instance() {
         return;

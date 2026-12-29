@@ -1,7 +1,10 @@
 //! The popup: a caption and one slider, in the style of a Windows 11 flyout.
 
 use rune::tok::{self, type_};
-use rune::{AppSpec, Cx, Drag, El, Key, KeyEvent, Phase, Tx, WheelEvent, col, el, row, text};
+use rune::{
+    AppSpec, Cx, Drag, El, Key, KeyEvent, LineCap, Path, Phase, Shape, Tx, WheelEvent, col, el,
+    oklch, row, spacer, text,
+};
 
 pub const WIDTH: f32 = 320.0;
 pub const HEIGHT: f32 = 84.0;
@@ -15,6 +18,8 @@ const ROW: f32 = 28.0;
 const THUMB: f32 = 20.0;
 const DOT: f32 = 12.0;
 const RAIL: f32 = 4.0;
+const BUTTON: f32 = 24.0;
+const POWER: f32 = 14.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -30,9 +35,23 @@ pub struct State {
     mode: Mode,
     /// Set once the user moves the slider, so a slow monitor read cannot pull it back.
     touched: bool,
+    /// The power button was clicked once and waits for the confirming click.
+    armed: bool,
 }
 
 impl State {
+    /// A fixed state for `examples/shot.rs`.
+    #[cfg(debug_assertions)]
+    #[allow(dead_code)]
+    pub fn demo(armed: bool) -> Self {
+        State {
+            level: 70,
+            mode: Mode::Hdr,
+            touched: false,
+            armed,
+        }
+    }
+
     pub fn report(&mut self, level: Option<u8>, mode: Mode) {
         self.mode = mode;
         if let (Some(level), false) = (level, self.touched) {
@@ -43,12 +62,20 @@ impl State {
     /// A new popup session: the next monitor read wins again.
     pub fn reopen(&mut self) {
         self.touched = false;
+        self.armed = false;
+    }
+
+    /// True on the confirming click; the first one only arms the button.
+    fn press_power(&mut self) -> bool {
+        self.armed = !self.armed;
+        !self.armed
     }
 
     /// True when the shown value changed.
     fn set(&mut self, level: i32) -> bool {
         let level = level.clamp(0, 100) as u8;
         self.touched = true;
+        self.armed = false;
         if level == self.level {
             return false;
         }
@@ -73,6 +100,7 @@ pub fn spec() -> AppSpec<State> {
                 level: 0,
                 mode: Mode::Loading,
                 touched: false,
+                armed: false,
             },
             view,
         )
@@ -81,6 +109,7 @@ pub fn spec() -> AppSpec<State> {
 
 fn on_key(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
     match event.key {
+        Key::Escape if state.armed => state.armed = false,
         Key::Escape => crate::hide_popup(),
         Key::Left | Key::Down => state.step(-1),
         Key::Right | Key::Up => state.step(1),
@@ -111,7 +140,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(theme.bg)
         .px(PAD)
-        .py(14.0)
+        .py(12.0)
         .gap(8.0)
         .on_wheel(|s: &mut State, e: WheelEvent, _| {
             if e.dy != 0.0 {
@@ -120,10 +149,18 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             true
         })
         .child(
-            text(caption)
-                .key("caption")
-                .font(type_::LABEL)
-                .color(theme.text_secondary),
+            row()
+                .key("header")
+                .h(BUTTON)
+                .center_y()
+                .child(
+                    text(caption)
+                        .key("caption")
+                        .font(type_::LABEL)
+                        .color(theme.text_secondary),
+                )
+                .child(spacer())
+                .child(power_button(state.armed, theme)),
         )
         .child(
             row()
@@ -140,6 +177,63 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                             .color(theme.text),
                     ),
                 ),
+        )
+}
+
+/// Turns the displays off, but only on the second click.
+fn power_button(armed: bool, theme: tok::Theme) -> El {
+    let button = row()
+        .key("power")
+        .h(BUTTON)
+        .center()
+        .radius(BUTTON / 2.0)
+        .on_press(|s: &mut State| {
+            if s.press_power() {
+                crate::turn_off_displays();
+            }
+        });
+    if armed {
+        button
+            .label("Confirm turning off the display")
+            .px(10.0)
+            .fill(oklch(0.55, 0.19, 27.0))
+            .child(
+                text("Turn off?")
+                    .font(type_::LABEL)
+                    .color(rune::Color::WHITE),
+            )
+    } else {
+        button
+            .label("Turn off display")
+            .w(BUTTON)
+            .hover_fill(theme.control_off)
+            .child(
+                el().size(POWER, POWER)
+                    .shape(power_symbol(theme.text_secondary)),
+            )
+    }
+}
+
+/// A ring open at the top with a bar through the gap.
+fn power_symbol(color: rune::Color) -> Shape {
+    const WIDTH: f32 = 1.6;
+    const GAP: f32 = 0.75;
+    let centre = POWER / 2.0;
+    let top = -std::f32::consts::FRAC_PI_2;
+    let ring = Path::arc(
+        [centre, centre + 0.5],
+        5.5,
+        top + GAP,
+        top + std::f32::consts::TAU - GAP,
+    );
+    Shape::new()
+        .stroke_path(&ring, WIDTH, LineCap::Round, color)
+        .line(
+            [centre, 1.0],
+            [centre, centre],
+            WIDTH,
+            LineCap::Round,
+            color,
         )
 }
 
@@ -194,4 +288,32 @@ fn slider(state: &State, theme: tok::Theme, accent: rune::Color) -> El {
                 .border(1.0, theme.edge),
         )
         .child(circle(x, middle, DOT).key("dot").fill(accent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        (spec().init)()
+    }
+
+    #[test]
+    fn power_needs_a_second_click() {
+        let mut s = state();
+        assert!(!s.press_power());
+        assert!(s.press_power());
+        assert!(!s.press_power(), "a confirmed click disarms the button");
+    }
+
+    #[test]
+    fn other_input_disarms_the_power_button() {
+        let mut s = state();
+        s.press_power();
+        s.step(1);
+        assert!(!s.press_power());
+
+        s.reopen();
+        assert!(!s.press_power());
+    }
 }

@@ -2,6 +2,8 @@
 
 use std::mem::{size_of, transmute};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
 
 use rune::raw_window_handle::{RawWindowHandle, WindowHandle};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT};
@@ -21,10 +23,14 @@ use windows_sys::Win32::UI::HiDpi::{
     GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetCursorPos, GetWindowLongW, SM_CXSMICON, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_SYSMENU,
+    GWL_STYLE, GetCursorPos, GetWindowLongW, PostMessageW, SC_MONITORPOWER, SM_CXSMICON,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
+    SetWindowPos, WM_SYSCOMMAND, WS_SYSMENU,
 };
 use windows_sys::w;
+
+/// The popup's window handle, 0 until it has been created.
+static POPUP: AtomicIsize = AtomicIsize::new(0);
 
 pub fn set_dpi_aware() {
     // SAFETY: a documented constant; failing (already set) is harmless.
@@ -119,6 +125,7 @@ pub fn style_popup(window: WindowHandle<'_>) {
     };
     let hwnd = handle.hwnd.get() as HWND;
     let preference = DWMWCP_ROUND;
+    POPUP.store(hwnd as isize, Ordering::Relaxed);
     // SAFETY: a live window handle and an attribute of the stated size.
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
@@ -132,4 +139,18 @@ pub fn style_popup(window: WindowHandle<'_>) {
             size_of_val(&preference) as u32,
         )
     };
+}
+
+/// Puts all displays into power saving, like Windows' idle timeout. Any input wakes them.
+pub fn turn_off_displays() {
+    let popup = POPUP.load(Ordering::Relaxed);
+    if popup == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        // The hand still resting on the mouse after the click would wake the screen at once.
+        std::thread::sleep(Duration::from_millis(500));
+        // SAFETY: posting to a handle is safe even if the window is gone. 2 means "off".
+        unsafe { PostMessageW(popup as HWND, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2) };
+    });
 }

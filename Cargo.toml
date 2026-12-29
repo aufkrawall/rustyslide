@@ -21,6 +21,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Offscreen rendering for `examples/shot.rs`; not part of the app.
+[dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "81b29cf922b81c9cfa07af142719eaece0c7f59e", default-features = false, features = ["tooling"] }
+
 [profile.release]
 opt-level = "z"
 lto = "fat"
