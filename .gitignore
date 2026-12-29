@@ -1,1 +1,10 @@
 /target
+/dist
+
+# Machine-local
+.claude/
+tool-paths.env
+debug-tool-manifest.json
+debug-tool-warnings.txt
+debug-tool-availability.md
+__pycache__/

@@ -1,28 +1,67 @@
-# rustyslide
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="rustyslide icon">
+</p>
 
-A tray brightness slider for Windows 11. Click the tray icon, drag, done.
+<h1 align="center">rustyslide</h1>
+
+<p align="center">A tray brightness slider for Windows 11, for SDR and HDR monitors.</p>
+
+<p align="center">
+  <img src="assets/popup-dark.png" width="320" alt="The popup with its brightness slider and power button">
+  <img src="assets/popup-confirm.png" width="320" alt="The power button asking for confirmation">
+</p>
+
+Click the tray icon, drag, done.
+
+## Features
 
 - **SDR mode:** sets the monitor's backlight over DDC/CI (enable DDC/CI in the monitor's menu).
 - **HDR mode:** sets Windows' "SDR content brightness", since monitors usually lock DDC/CI in HDR.
   HDR content itself has no brightness control in Windows.
 - One slider drives all monitors.
+- **Power button:** turns the displays off after a second, confirming click. Mouse or keyboard
+  input wakes them.
 - Mouse drag, mouse wheel, arrow keys, Page Up/Down, Home/End. Escape or clicking elsewhere closes.
-- Right-click the icon for "Start with Windows" and "Exit".
+- Follows the light and dark theme.
+- Right-click the tray icon for "Start with Windows" and "Exit".
+
+## Install
+
+1. Download the zip from the [latest release](https://github.com/aufkrawall/rustyslide/releases/latest).
+2. Unpack it to a permanent place. "Start with Windows" records the exe's current path.
+3. Run `rustyslide.exe`. The sun icon appears in the tray (possibly in the overflow area).
+
+The exe is not code-signed, so Windows SmartScreen may warn on the first start. Each release comes
+with a SHA-256 checksum, and you can build it yourself.
+
+To uninstall, turn off "Start with Windows", choose "Exit" and delete the folder.
+
+## Limits
+
+- Laptop internal panels use WMI, not DDC/CI, and their backlight is not supported.
+- Setting the HDR level uses an undocumented Windows call, which a Windows update could break.
+- The power button does what Windows' screen timeout does. On PCs with Modern Standby that can
+  also start standby.
 
 ## Build
 
     cargo build --release
 
-The result is `target\release\rustyslide.exe`. Put it somewhere permanent before enabling
-"Start with Windows", which records the exe's current path.
+This needs the MSVC build tools with the Windows SDK, and a Rust compiler newer than 1.98 (built
+with nightly, December 2026). The result is `target\release\rustyslide.exe`.
+
+`pwsh tools/package.ps1` builds the release zip and keeps local paths out of the exe.
+
+| Command | Purpose |
+|---|---|
+| `cargo test` | Unit tests |
+| `cargo run --example probe` | List the monitors the app can drive, without changing anything |
+| `cargo run --example shot -- out.png dark` | Render the popup to a PNG |
+| `python tools/make-icon.py` | Regenerate the icon images (needs Pillow) |
 
 The UI is [Rune](https://github.com/anomalyco/rune) (pre-release, pinned by revision) with
-`CpuFirst::Only`, so it draws on the CPU. Rune still links its GPU code, and needs a newer compiler
-than Rust 1.98 (built with nightly 1.100.0, 2026-08-25).
+`CpuFirst::Only`, so it draws on the CPU.
 
-## Limits
+## License
 
-- Laptop internal panels use WMI, not DDC/CI, and are not supported.
-- Setting the HDR level uses an undocumented Windows call.
-
-`cargo run --example probe` lists the monitors the app can drive, without changing anything.
+[MIT](LICENSE). Release zips include the licenses of the bundled dependencies.
