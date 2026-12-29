@@ -213,9 +213,10 @@ fn power_button(armed: bool, theme: tok::Theme) -> El {
 
 /// A ring open at the top with a bar through the gap. An icon rather than a painted shape,
 /// whose strokes come out with visibly stepped edges at this size.
+/// The ring is two mirrored halves: as a single arc its sides anti-alias differently.
 static POWER_SYMBOL: Icon = Icon::svg(
     "power",
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 2.5v9M6.6 6.8a8.5 8.5 0 1 0 10.8 0"/></svg>"#,
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 2.5v9M6.6 6.8A8.5 8.5 0 0 0 12 21.865M17.4 6.8A8.5 8.5 0 0 1 12 21.865"/></svg>"#,
 );
 
 fn circle(x: f32, y: f32, diameter: f32) -> El {
