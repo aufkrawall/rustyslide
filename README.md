@@ -8,7 +8,6 @@
 
 <p align="center">
   <img src="assets/popup-dark.png" width="320" alt="The popup with its brightness slider and power button">
-  <img src="assets/popup-confirm.png" width="320" alt="The power button asking for confirmation">
 </p>
 
 Click the tray icon, drag, done.
