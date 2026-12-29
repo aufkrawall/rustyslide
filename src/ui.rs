@@ -2,8 +2,8 @@
 
 use rune::tok::{self, type_};
 use rune::{
-    AppSpec, Cx, Drag, El, Key, KeyEvent, LineCap, Path, Phase, Shape, Tx, WheelEvent, col, el,
-    oklch, row, spacer, text,
+    AppSpec, Cx, Drag, El, Icon, Key, KeyEvent, Phase, Tx, WheelEvent, col, el, icon, oklch, row,
+    spacer, text,
 };
 
 pub const WIDTH: f32 = 320.0;
@@ -19,7 +19,7 @@ const THUMB: f32 = 20.0;
 const DOT: f32 = 12.0;
 const RAIL: f32 = 4.0;
 const BUTTON: f32 = 24.0;
-const POWER: f32 = 14.0;
+const POWER: f32 = 16.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -207,35 +207,16 @@ fn power_button(armed: bool, theme: tok::Theme) -> El {
             .label("Turn off display")
             .w(BUTTON)
             .hover_fill(theme.control_off)
-            .child(
-                el().size(POWER, POWER)
-                    .shape(power_symbol(theme.text_secondary)),
-            )
+            .child(icon(&POWER_SYMBOL, POWER).color(theme.text_secondary))
     }
 }
 
-/// A ring open at the top with a bar through the gap.
-fn power_symbol(color: rune::Color) -> Shape {
-    const WIDTH: f32 = 1.6;
-    const GAP: f32 = 0.75;
-    let centre = POWER / 2.0;
-    let top = -std::f32::consts::FRAC_PI_2;
-    let ring = Path::arc(
-        [centre, centre + 0.5],
-        5.5,
-        top + GAP,
-        top + std::f32::consts::TAU - GAP,
-    );
-    Shape::new()
-        .stroke_path(&ring, WIDTH, LineCap::Round, color)
-        .line(
-            [centre, 1.0],
-            [centre, centre],
-            WIDTH,
-            LineCap::Round,
-            color,
-        )
-}
+/// A ring open at the top with a bar through the gap. An icon rather than a painted shape,
+/// whose strokes come out with visibly stepped edges at this size.
+static POWER_SYMBOL: Icon = Icon::svg(
+    "power",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 2.5v9M6.6 6.8a8.5 8.5 0 1 0 10.8 0"/></svg>"#,
+);
 
 fn circle(x: f32, y: f32, diameter: f32) -> El {
     el().size(diameter, diameter)

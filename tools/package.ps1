@@ -75,9 +75,9 @@ foreach ($p in ($seen | ForEach-Object { $packages[$_] } | Sort-Object name, ver
 }
 
 $dist = Join-Path $root 'dist'
-$stage = Join-Path $dist 'stage'
+$stage = Join-Path $root 'target/package'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory -Force $stage | Out-Null
+New-Item -ItemType Directory -Force $dist, $stage | Out-Null
 Copy-Item $exe, (Join-Path $root 'LICENSE') $stage
 $notices = foreach ($entry in $texts.GetEnumerator()) {
     ('=' * 80), ($entry.Value -join "`n"), ('-' * 80), $entry.Key, ''
