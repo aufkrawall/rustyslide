@@ -7,6 +7,19 @@
 - **Laptop panels:** the slider now also sets the backlight of built-in panels, over WMI. Not yet
   tested on a real laptop.
 
+### Fixed
+
+- **Slider and display sync:** fixed cases where moving the slider before a pending monitor refresh
+  finished—or reopening the popup while a write was still queued—left the slider and monitors out of
+  sync, or kept the popup stuck on "No display" after monitors reappeared.
+- **Mirrored HDR + SDR displays:** fixed cloned setups dropping the SDR monitor when paired with an
+  HDR display, and retried display-config queries when topology changes mid-read.
+- **Display math and FFI:** zero-initialized padding in the HDR white-level request, rounded HDR
+  white levels to the nearest percent, and avoided `u32` overflow on DDC/CI conversions.
+- **Popup layout and Win32 cleanup:** shortened the no-display caption so it no longer collides with
+  the armed "Turn off?" button, freed the `uxtheme.dll` handle on each tray menu open, guarded
+  fallback popup positioning when monitor info fails, and fixed release builds of `examples/shot.rs`.
+
 ## 0.1.0
 
 First public release.

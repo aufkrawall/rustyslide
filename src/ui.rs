@@ -41,7 +41,6 @@ pub struct State {
 
 impl State {
     /// A fixed state for `examples/shot.rs`.
-    #[cfg(debug_assertions)]
     #[allow(dead_code)]
     pub fn demo(armed: bool) -> Self {
         State {
@@ -71,17 +70,28 @@ impl State {
         !self.armed
     }
 
-    /// True when the shown value changed.
-    fn set(&mut self, level: i32) -> bool {
+    /// Returns `(shown_changed, command_to_send)`.
+    fn apply_set(&mut self, level: i32) -> (bool, Option<u8>) {
         let level = level.clamp(0, 100) as u8;
+        let first_touch = !self.touched;
         self.touched = true;
         self.armed = false;
-        if level == self.level {
-            return false;
+        let changed = level != self.level;
+        if changed || first_touch {
+            self.level = level;
+            (changed, Some(level))
+        } else {
+            (false, None)
         }
-        self.level = level;
-        crate::send(crate::Command::Set(level));
-        true
+    }
+
+    /// True when the shown value changed.
+    fn set(&mut self, level: i32) -> bool {
+        let (changed, send) = self.apply_set(level);
+        if let Some(level) = send {
+            crate::send(crate::Command::Set(level));
+        }
+        changed
     }
 
     fn step(&mut self, by: i32) {
@@ -132,7 +142,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         Mode::Loading | Mode::Sdr => "Brightness",
         Mode::Hdr => "Brightness · HDR",
         Mode::Mixed => "Brightness · SDR + HDR",
-        Mode::None => "No adjustable display (enable DDC/CI)",
+        Mode::None => "No display (enable DDC/CI)",
     };
     col()
         .key("popup")
@@ -152,6 +162,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             row()
                 .key("header")
                 .h(BUTTON)
+                .gap(8.0)
                 .center_y()
                 .child(
                     text(caption)
@@ -252,7 +263,7 @@ fn slider(state: &State, theme: tok::Theme, accent: rune::Color) -> El {
         .label("Brightness")
         .size(TRACK, ROW)
         .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
-            if !d.cancelled() {
+            if !d.cancelled() && d.w > THUMB {
                 let fraction = (d.x - THUMB / 2.0) / (d.w - THUMB);
                 // A fast mouse moves far more often than the value changes; rebuilding
                 // the view for each of those moves would burn CPU for identical frames.
@@ -297,5 +308,20 @@ mod tests {
 
         s.reopen();
         assert!(!s.press_power());
+    }
+
+    #[test]
+    fn first_set_to_current_level_still_sends_command() {
+        let mut s = state();
+        s.report(Some(70), Mode::Sdr);
+        s.reopen();
+        // Same value as currently displayed, but before a pending Refresh completes:
+        // must still send Set(70) so hardware matches the user's choice.
+        assert_eq!(s.apply_set(70), (false, Some(70)));
+        assert!(s.touched);
+        // Subsequent identical moves while already touched must not spam commands.
+        assert_eq!(s.apply_set(70), (false, None));
+        s.report(Some(30), Mode::Sdr);
+        assert_eq!(s.level, 70);
     }
 }

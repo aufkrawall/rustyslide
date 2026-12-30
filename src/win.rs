@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 
 use rune::raw_window_handle::{RawWindowHandle, WindowHandle};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, FreeLibrary, GetLastError, HWND, POINT,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
@@ -63,6 +65,7 @@ pub fn follow_theme_in_menus() {
             let flush: unsafe extern "system" fn() = transmute(flush);
             flush();
         }
+        FreeLibrary(uxtheme);
     }
 }
 
@@ -100,15 +103,24 @@ pub fn popup_position(size: (f32, f32)) -> (i32, i32) {
     };
     let (mut dpi, mut dpi_y) = (96, 96);
     // SAFETY: plain out-parameters.
-    unsafe {
+    let has_monitor = unsafe {
         GetCursorPos(&mut cursor);
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info);
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-    }
+        let ok = GetMonitorInfoW(monitor, &mut info) != 0;
+        if ok {
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+        }
+        ok
+    };
     let scale = dpi as f32 / 96.0;
     let px = |v: f32| (v * scale).round() as i32;
     let (width, height, gap) = (px(size.0), px(size.1), px(GAP));
+    if !has_monitor {
+        return (
+            (cursor.x - width / 2).max(0),
+            (cursor.y - height - gap).max(0),
+        );
+    }
     let work = info.rcWork;
     let x = (cursor.x - width / 2)
         .min(work.right - width - gap)

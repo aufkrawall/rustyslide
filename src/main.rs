@@ -167,6 +167,28 @@ fn on_tray(event: TrayEvent) {
 /// panels that take longer join through `Command::PanelsReady`.
 const PANEL_WAIT: Duration = Duration::from_millis(300);
 
+#[derive(Debug, PartialEq, Eq)]
+struct Batch {
+    refresh: bool,
+    level: Option<u8>,
+}
+
+/// Collapses a batch of queued worker commands into a single refresh/set step.
+fn collapse_batch(commands: impl IntoIterator<Item = Command>, chosen: &mut Option<u8>) -> Batch {
+    let (mut refresh, mut late, mut level) = (false, false, None);
+    for command in commands {
+        match command {
+            Command::Refresh => (refresh, *chosen) = (true, None),
+            Command::PanelsReady => (refresh, late) = (true, true),
+            Command::Set(value) => (level, *chosen) = (Some(value), Some(value)),
+        }
+    }
+    if late {
+        level = level.or(*chosen);
+    }
+    Batch { refresh, level }
+}
+
 /// Owns the monitor handles. DDC/CI writes take tens of milliseconds, so everything queued while
 /// one is in flight collapses into the newest value and the UI never waits.
 fn brightness_worker(commands: Receiver<Command>) {
@@ -174,28 +196,22 @@ fn brightness_worker(commands: Receiver<Command>) {
     // The level chosen since the popup opened, for panels that turn up after it was set.
     let mut chosen = None;
     while let Ok(first) = commands.recv() {
-        let (mut refresh, mut late, mut level) = (false, false, None);
-        for command in std::iter::once(first).chain(commands.try_iter()) {
-            match command {
-                Command::Refresh => (refresh, chosen) = (true, None),
-                Command::PanelsReady => (refresh, late) = (true, true),
-                Command::Set(value) => (level, chosen) = (Some(value), Some(value)),
-            }
-        }
-        if late {
-            level = level.or(chosen);
-        }
-        if refresh || monitors.is_empty() {
+        let batch = collapse_batch(
+            std::iter::once(first).chain(commands.try_iter()),
+            &mut chosen,
+        );
+        let enumerated = batch.refresh || monitors.is_empty();
+        if enumerated {
             monitors.clear();
             monitors = display::enumerate(PANEL_WAIT, || send(Command::PanelsReady));
-            if refresh {
-                report(&monitors);
-            }
         }
-        if let Some(level) = level {
+        if let Some(level) = batch.level {
             for monitor in &mut monitors {
                 monitor.set(level);
             }
+        }
+        if enumerated {
+            report(&monitors);
         }
     }
 }
@@ -213,4 +229,37 @@ fn report(monitors: &[display::Monitor]) {
         (false, false) => ui::Mode::None,
     };
     app.update(move |state, _| state.report(current, mode));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_followed_by_refresh_keeps_level_and_clears_chosen() {
+        let mut chosen = None;
+        let batch = collapse_batch([Command::Set(40), Command::Refresh], &mut chosen);
+        assert_eq!(
+            batch,
+            Batch {
+                refresh: true,
+                level: Some(40),
+            }
+        );
+        assert_eq!(chosen, None);
+    }
+
+    #[test]
+    fn panels_ready_reapplies_chosen_level() {
+        let mut chosen = Some(65);
+        let batch = collapse_batch([Command::PanelsReady], &mut chosen);
+        assert_eq!(
+            batch,
+            Batch {
+                refresh: true,
+                level: Some(65),
+            }
+        );
+        assert_eq!(chosen, Some(65));
+    }
 }

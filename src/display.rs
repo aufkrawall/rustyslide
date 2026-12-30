@@ -10,7 +10,9 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use windows_sys::Win32::Devices::Display::*;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LPARAM, LUID, RECT};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, LUID, RECT,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::core::BOOL;
 
@@ -36,6 +38,7 @@ struct SetSdrWhiteLevel {
     header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
     level: u32,
     final_value: u8,
+    _pad: [u8; 3],
 }
 
 // One value per monitor, so the size gap between variants costs nothing worth boxing for.
@@ -83,12 +86,13 @@ impl Monitor {
                     ),
                     level: 1000 + u32::from(percent) * 50,
                     final_value: 1,
+                    _pad: [0; 3],
                 };
                 // SAFETY: the header's size matches the struct it starts.
                 unsafe { DisplayConfigSetDeviceInfo(&request.header) };
             }
             Target::Ddc { handle, max } => {
-                let value = (u32::from(percent) * max + 50) / 100;
+                let value = percent_to_ddc(percent, *max);
                 // SAFETY: the handle stays open until `Drop`.
                 unsafe { SetVCPFeature(handle.hPhysicalMonitor, VCP_BRIGHTNESS, value) };
             }
@@ -130,33 +134,46 @@ pub struct ActivePath {
 }
 
 pub fn active_paths() -> Vec<ActivePath> {
-    let (mut path_count, mut mode_count) = (0, 0);
-    // SAFETY: plain out-parameters.
-    if unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-    } != ERROR_SUCCESS
-    {
-        return Vec::new();
-    }
-    // SAFETY: both are plain-old-data for which zero is valid.
-    let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = vec![unsafe { zeroed() }; path_count as usize];
-    // SAFETY: as above.
-    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = vec![unsafe { zeroed() }; mode_count as usize];
-    // SAFETY: the counts are the buffers' lengths.
-    let status = unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            null_mut(),
-        )
+    let mut retries = 0;
+    let paths = loop {
+        let (mut path_count, mut mode_count) = (0, 0);
+        // SAFETY: plain out-parameters.
+        if unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        } != ERROR_SUCCESS
+        {
+            return Vec::new();
+        }
+        // SAFETY: both are plain-old-data for which zero is valid.
+        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> =
+            vec![unsafe { zeroed() }; path_count as usize];
+        // SAFETY: as above.
+        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
+            vec![unsafe { zeroed() }; mode_count as usize];
+        // SAFETY: the counts are the buffers' lengths.
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                null_mut(),
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            retries += 1;
+            if retries < 4 {
+                continue;
+            }
+            return Vec::new();
+        }
+        if status != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        paths.truncate(path_count as usize);
+        break paths;
     };
-    if status != ERROR_SUCCESS {
-        return Vec::new();
-    }
-    paths.truncate(path_count as usize);
 
     paths
         .iter()
@@ -225,7 +242,19 @@ fn hdr_level(adapter: LUID, id: u32) -> Option<u8> {
     );
     // SAFETY: the header's size matches its struct.
     let ok = unsafe { DisplayConfigGetDeviceInfo(&mut white.header) == 0 };
-    ok.then(|| (white.SDRWhiteLevel.saturating_sub(1000) / 50).min(100) as u8)
+    ok.then(|| sdr_white_to_percent(white.SDRWhiteLevel))
+}
+
+fn sdr_white_to_percent(white_level: u32) -> u8 {
+    ((u64::from(white_level).saturating_sub(1000) + 25) / 50).min(100) as u8
+}
+
+fn ddc_to_percent(current: u32, max: u32) -> u8 {
+    ((u64::from(current) * 100 + u64::from(max) / 2) / u64::from(max)).min(100) as u8
+}
+
+fn percent_to_ddc(percent: u8, max: u32) -> u32 {
+    ((u64::from(percent) * u64::from(max) + 50) / 100) as u32
 }
 
 fn is_hdr(adapter: LUID, id: u32) -> bool {
@@ -292,13 +321,15 @@ pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
         if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
             continue;
         }
-        let (mut handled, mut hdr) = (0, false);
+        let mut handled = 0;
         let shown: Vec<_> = paths
             .iter()
             .filter(|p| p.gdi_name == info.szDevice)
             .collect();
         for path in &shown {
-            if let Some(i) = panels.iter().position(|p| p.instance == path.instance) {
+            if !path.instance.is_empty()
+                && let Some(i) = panels.iter().position(|p| p.instance == path.instance)
+            {
                 let panel = panels.swap_remove(i);
                 out.push(Monitor {
                     level: panel.level,
@@ -316,11 +347,12 @@ pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
                     },
                     level,
                 });
-                hdr = true;
+                handled += 1;
             }
         }
-        // DDC/CI covers what is left, such as an external monitor mirroring a laptop panel.
-        if !hdr && (shown.is_empty() || handled < shown.len()) {
+        // DDC/CI covers what is left, such as an external monitor mirroring a laptop panel
+        // or an SDR monitor mirroring an HDR display.
+        if shown.is_empty() || handled < shown.len() {
             out.extend(ddc_monitors(monitor));
         }
     }
@@ -330,7 +362,7 @@ pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
 fn ddc_monitors(monitor: HMONITOR) -> Vec<Monitor> {
     let mut count = 0;
     // SAFETY: plain out-parameter.
-    if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) } == 0 {
+    if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) } == 0 || count == 0 {
         return Vec::new();
     }
     // SAFETY: POD.
@@ -362,9 +394,35 @@ fn ddc_monitors(monitor: HMONITOR) -> Vec<Monitor> {
                 return None;
             }
             Some(Monitor {
-                level: ((current * 100 + max / 2) / max).min(100) as u8,
+                level: ddc_to_percent(current, max),
                 target: Target::Ddc { handle, max },
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdr_white_level_rounds_to_nearest_percent() {
+        assert_eq!(sdr_white_to_percent(0), 0);
+        assert_eq!(sdr_white_to_percent(1000), 0);
+        assert_eq!(sdr_white_to_percent(1024), 0);
+        assert_eq!(sdr_white_to_percent(1025), 1);
+        assert_eq!(sdr_white_to_percent(1049), 1);
+        assert_eq!(sdr_white_to_percent(3500), 50);
+        assert_eq!(sdr_white_to_percent(6000), 100);
+        assert_eq!(sdr_white_to_percent(u32::MAX), 100);
+    }
+
+    #[test]
+    fn ddc_conversions_avoid_u32_overflow() {
+        assert_eq!(ddc_to_percent(50, 100), 50);
+        assert_eq!(ddc_to_percent(u32::MAX, u32::MAX), 100);
+        assert_eq!(ddc_to_percent(u32::MAX / 2, u32::MAX), 50);
+        assert_eq!(percent_to_ddc(100, u32::MAX), u32::MAX);
+        assert_eq!(percent_to_ddc(50, 100), 50);
+    }
 }
