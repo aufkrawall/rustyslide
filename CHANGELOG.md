@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### New
+
+- **Laptop panels:** the slider now also sets the backlight of built-in panels, over WMI. Not yet
+  tested on a real laptop.
+
 ## 0.1.0
 
 First public release.

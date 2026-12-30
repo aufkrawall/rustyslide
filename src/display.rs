@@ -1,5 +1,9 @@
 //! Per-monitor brightness. SDR mode drives the panel over DDC/CI; HDR mode drives Windows'
-//! "SDR content brightness" (SDR white level), since monitors usually lock DDC there.
+//! "SDR content brightness" (SDR white level), since monitors usually lock DDC there. Built-in
+//! laptop panels have a backlight control of their own that works in both modes.
+
+#[path = "backlight.rs"]
+pub mod backlight;
 
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -45,6 +49,7 @@ enum Target {
         handle: PHYSICAL_MONITOR,
         max: u32,
     },
+    Backlight(backlight::Panel),
 }
 
 pub struct Monitor {
@@ -56,6 +61,12 @@ pub struct Monitor {
 impl Monitor {
     pub fn is_hdr(&self) -> bool {
         matches!(self.target, Target::Hdr { .. })
+    }
+
+    /// For the probe example.
+    #[allow(dead_code)]
+    pub fn is_built_in(&self) -> bool {
+        matches!(self.target, Target::Backlight(_))
     }
 
     pub fn set(&mut self, percent: u8) {
@@ -80,6 +91,9 @@ impl Monitor {
                 // SAFETY: the handle stays open until `Drop`.
                 unsafe { SetVCPFeature(handle.hPhysicalMonitor, VCP_BRIGHTNESS, value) };
             }
+            Target::Backlight(panel) => {
+                let _ = panel.set(percent);
+            }
         }
         self.level = percent;
     }
@@ -103,15 +117,18 @@ fn header(kind: i32, size: usize, adapter: LUID, id: u32) -> DISPLAYCONFIG_DEVIC
     }
 }
 
-struct HdrPath {
+/// An active connection from a desktop monitor to a display. Mirrored displays share a `gdi_name`.
+pub struct ActivePath {
     gdi_name: [u16; 32],
     adapter: LUID,
     id: u32,
-    level: u8,
+    /// PnP instance of the display, empty if unknown.
+    pub instance: String,
+    /// SDR content brightness, if the display is in HDR mode.
+    hdr_level: Option<u8>,
 }
 
-/// Active display paths that are currently in HDR mode.
-fn hdr_paths() -> Vec<HdrPath> {
+pub fn active_paths() -> Vec<ActivePath> {
     let (mut path_count, mut mode_count) = (0, 0);
     // SAFETY: plain out-parameters.
     if unsafe {
@@ -143,10 +160,6 @@ fn hdr_paths() -> Vec<HdrPath> {
     paths
         .iter()
         .filter_map(|path| {
-            let (adapter, id) = (path.targetInfo.adapterId, path.targetInfo.id);
-            if !is_hdr(adapter, id) {
-                return None;
-            }
             // SAFETY: POD, filled in below.
             let mut source: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { zeroed() };
             source.header = header(
@@ -155,27 +168,56 @@ fn hdr_paths() -> Vec<HdrPath> {
                 path.sourceInfo.adapterId,
                 path.sourceInfo.id,
             );
-            // SAFETY: POD, filled in below.
-            let mut white: DISPLAYCONFIG_SDR_WHITE_LEVEL = unsafe { zeroed() };
-            white.header = header(
-                DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-                size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(),
-                adapter,
-                id,
-            );
-            // SAFETY: each header's size matches its struct.
-            let ok = unsafe {
-                DisplayConfigGetDeviceInfo(&mut source.header) == 0
-                    && DisplayConfigGetDeviceInfo(&mut white.header) == 0
-            };
-            ok.then(|| HdrPath {
+            // SAFETY: the header's size matches its struct.
+            if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+                return None;
+            }
+            let (adapter, id) = (path.targetInfo.adapterId, path.targetInfo.id);
+            Some(ActivePath {
                 gdi_name: source.viewGdiDeviceName,
                 adapter,
                 id,
-                level: (white.SDRWhiteLevel.saturating_sub(1000) / 50).min(100) as u8,
+                instance: instance(adapter, id),
+                hdr_level: hdr_level(adapter, id),
             })
         })
         .collect()
+}
+
+fn instance(adapter: LUID, id: u32) -> String {
+    // SAFETY: POD, filled in below.
+    let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { zeroed() };
+    target.header = header(
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(),
+        adapter,
+        id,
+    );
+    // SAFETY: the header's size matches its struct.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
+        return String::new();
+    }
+    let path = &target.monitorDevicePath;
+    let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    backlight::instance_from_device_path(&String::from_utf16_lossy(&path[..len]))
+}
+
+/// The SDR content brightness of a display in HDR mode.
+fn hdr_level(adapter: LUID, id: u32) -> Option<u8> {
+    if !is_hdr(adapter, id) {
+        return None;
+    }
+    // SAFETY: POD, filled in below.
+    let mut white: DISPLAYCONFIG_SDR_WHITE_LEVEL = unsafe { zeroed() };
+    white.header = header(
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+        size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(),
+        adapter,
+        id,
+    );
+    // SAFETY: the header's size matches its struct.
+    let ok = unsafe { DisplayConfigGetDeviceInfo(&mut white.header) == 0 };
+    ok.then(|| (white.SDRWhiteLevel.saturating_sub(1000) / 50).min(100) as u8)
 }
 
 fn is_hdr(adapter: LUID, id: u32) -> bool {
@@ -223,7 +265,9 @@ pub fn enumerate() -> Vec<Monitor> {
             &mut handles as *mut _ as LPARAM,
         )
     };
-    let hdr = hdr_paths();
+    let paths = active_paths();
+    // An error leaves the external monitors usable; the probe example prints it.
+    let mut panels = backlight::panels().unwrap_or_default();
     let mut out = Vec::new();
     for monitor in handles {
         // SAFETY: POD, sized below.
@@ -233,17 +277,34 @@ pub fn enumerate() -> Vec<Monitor> {
         if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
             continue;
         }
-        if let Some(path) = hdr.iter().find(|p| p.gdi_name == info.szDevice) {
-            out.push(Monitor {
-                target: Target::Hdr {
-                    adapter: path.adapter,
-                    id: path.id,
-                },
-                level: path.level,
-            });
-            continue;
+        let (mut handled, mut hdr) = (0, false);
+        let shown: Vec<_> = paths
+            .iter()
+            .filter(|p| p.gdi_name == info.szDevice)
+            .collect();
+        for path in &shown {
+            if let Some(i) = panels.iter().position(|p| p.instance == path.instance) {
+                let panel = panels.swap_remove(i);
+                out.push(Monitor {
+                    level: panel.level,
+                    target: Target::Backlight(panel),
+                });
+                handled += 1;
+            } else if let Some(level) = path.hdr_level {
+                out.push(Monitor {
+                    target: Target::Hdr {
+                        adapter: path.adapter,
+                        id: path.id,
+                    },
+                    level,
+                });
+                hdr = true;
+            }
         }
-        out.extend(ddc_monitors(monitor));
+        // DDC/CI covers what is left, such as an external monitor mirroring a laptop panel.
+        if !hdr && (shown.is_empty() || handled < shown.len()) {
+            out.extend(ddc_monitors(monitor));
+        }
     }
     out
 }

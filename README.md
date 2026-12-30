@@ -17,7 +17,9 @@ Click the tray icon, drag, done.
 - **SDR mode:** sets the monitor's backlight over DDC/CI (enable DDC/CI in the monitor's menu).
 - **HDR mode:** sets Windows' "SDR content brightness", since monitors usually lock DDC/CI in HDR.
   HDR content itself has no brightness control in Windows.
-- One slider drives all monitors.
+- **Laptop panels:** sets the built-in panel's backlight over WMI, in SDR and HDR mode. Not yet
+  tested on a real laptop.
+- One slider drives all monitors, including a laptop panel next to external ones.
 - **Power button:** turns the displays off after a second, confirming click. Mouse or keyboard
   input wakes them.
 - Mouse drag, mouse wheel, arrow keys, Page Up/Down, Home/End. Escape or clicking elsewhere closes.
@@ -37,7 +39,8 @@ To uninstall, turn off "Start with Windows", choose "Exit" and delete the folder
 
 ## Limits
 
-- Laptop internal panels use WMI, not DDC/CI, and their backlight is not supported.
+- Laptop panels need a driver that offers Windows' own brightness control. `cargo run --example
+  probe` shows whether the panel is found.
 - Setting the HDR level uses an undocumented Windows call, which a Windows update could break.
 - The power button does what Windows' screen timeout does. On PCs with Modern Standby that can
   also start standby.
@@ -53,7 +56,7 @@ with nightly, December 2026). The result is `target\release\rustyslide.exe`.
 
 | Command | Purpose |
 |---|---|
-| `cargo test` | Unit tests |
+| `cargo test` | Unit tests (`-- --include-ignored` adds the ones that need WMI and a monitor) |
 | `cargo run --example probe` | List the monitors the app can drive, without changing anything |
 | `cargo run --example shot -- out.png dark` | Render the popup to a PNG |
 | `python tools/make-icon.py` | Regenerate the icon images (needs Pillow) |

@@ -1,0 +1,360 @@
+//! Backlight of built-in (laptop) panels, which Windows exposes over WMI instead of DDC/CI.
+
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::rc::Rc;
+
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+};
+use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_UI1};
+use windows::Win32::System::Wmi::*;
+use windows::core::{BSTR, Error, HRESULT, HSTRING, Result};
+
+/// Bounds each wait, so a stuck WMI provider cannot block the brightness thread for good.
+const QUERY_TIMEOUT_MS: i32 = 2000;
+
+pub struct Panel {
+    /// PnP instance, comparable with [`instance_from_device_path`].
+    pub instance: String,
+    /// 0..=100
+    pub level: u8,
+    /// The percentages the panel supports.
+    steps: Vec<u8>,
+    path: BSTR,
+    set_brightness: Rc<Method>,
+}
+
+impl Panel {
+    pub fn set(&self, percent: u8) -> Result<()> {
+        let level = nearest(&self.steps, percent);
+        self.set_brightness
+            .call(&self.path, &brightness_args(level))
+            .map(drop)
+    }
+}
+
+fn brightness_args(level: u8) -> [(&'static str, VARIANT); 2] {
+    [
+        // Seconds. CIM passes uint32 as VT_I4.
+        ("Timeout", VARIANT::from(1i32)),
+        ("Brightness", VARIANT::from(level)),
+    ]
+}
+
+/// The built-in panels with a controllable backlight. PCs without one report "not supported" or
+/// an unknown class, which is an empty list here.
+pub fn panels() -> Result<Vec<Panel>> {
+    let wmi = Wmi::connect()?;
+    let states = match wmi.instances("WmiMonitorBrightness") {
+        Ok(states) if !states.is_empty() => states,
+        Ok(_) => return Ok(Vec::new()),
+        Err(e) if is_absent(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let set_brightness = Rc::new(wmi.method("WmiMonitorBrightnessMethods", "WmiSetBrightness")?);
+    let mut paths = Vec::new();
+    for object in wmi.instances("WmiMonitorBrightnessMethods")? {
+        paths.push((
+            text(&object, "InstanceName")?,
+            BSTR::from(text(&object, "__PATH")?),
+        ));
+    }
+
+    let mut out = Vec::new();
+    for state in states {
+        let name = text(&state, "InstanceName")?;
+        let Some((_, path)) = paths.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
+            continue;
+        };
+        let level = u32::try_from(&get(&state, "CurrentBrightness")?)?;
+        let count = u32::try_from(&get(&state, "Levels")?)?;
+        let mut steps = bytes(&get(&state, "Level")?)?;
+        steps.truncate(count as usize);
+        out.push(Panel {
+            instance: instance_from_wmi(&name),
+            level: level.min(100) as u8,
+            steps,
+            path: path.clone(),
+            set_brightness: set_brightness.clone(),
+        });
+    }
+    Ok(out)
+}
+
+fn is_absent(error: &Error) -> bool {
+    [WBEM_E_NOT_SUPPORTED, WBEM_E_INVALID_CLASS, WBEM_E_NOT_FOUND]
+        .iter()
+        .any(|code| error.code().0 == code.0)
+}
+
+/// `DISPLAY\ABC1234\4&1&0&UID8388688_0` without WMI's trailing instance index.
+fn instance_from_wmi(name: &str) -> String {
+    let instance = match name.rsplit_once('_') {
+        Some((head, index)) if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) => {
+            head
+        }
+        _ => name,
+    };
+    instance.to_ascii_uppercase()
+}
+
+/// The PnP instance inside a monitor device path such as
+/// `\\?\DISPLAY#ABC1234#4&1&0&UID8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}`.
+pub fn instance_from_device_path(path: &str) -> String {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let path = path.rsplit_once("#{").map_or(path, |(head, _)| head);
+    path.replace('#', "\\").to_ascii_uppercase()
+}
+
+fn nearest(steps: &[u8], percent: u8) -> u8 {
+    steps
+        .iter()
+        .copied()
+        .min_by_key(|step| step.abs_diff(percent))
+        .unwrap_or(percent)
+}
+
+struct Wmi {
+    services: IWbemServices,
+}
+
+impl Wmi {
+    /// Connects to `root\wmi`, initializing COM for this thread on first use.
+    fn connect() -> Result<Self> {
+        thread_local! {
+            // Never undone: the thread that drives the monitors lives as long as the process.
+            // A failure (another apartment type) still leaves COM usable.
+            // SAFETY: no preconditions.
+            static COM: () = { let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }; };
+        }
+        COM.with(|()| ());
+        let none = BSTR::new();
+        // SAFETY: COM is initialized on this thread and all arguments outlive the calls.
+        unsafe {
+            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
+            let services = locator.ConnectServer(
+                &BSTR::from(r"root\wmi"),
+                &none,
+                &none,
+                &none,
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
+                &none,
+                None,
+            )?;
+            // WMI providers act as the caller, which the default blanket does not allow.
+            CoSetProxyBlanket(
+                &services,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                None,
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            )?;
+            Ok(Self { services })
+        }
+    }
+
+    fn instances(&self, class: &str) -> Result<Vec<IWbemClassObject>> {
+        // SAFETY: plain COM calls on a live connection.
+        let rows = unsafe {
+            self.services.ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(format!("SELECT * FROM {class}")),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )?
+        };
+        let mut out = Vec::new();
+        loop {
+            let (mut row, mut returned) = ([None], 0);
+            // SAFETY: `row` and `returned` are valid out-parameters.
+            unsafe { rows.Next(QUERY_TIMEOUT_MS, &mut row, &mut returned) }.ok()?;
+            // Nothing returned: the end, or the timeout.
+            let [Some(object)] = row else { return Ok(out) };
+            out.push(object);
+        }
+    }
+
+    fn method(&self, class: &str, name: &str) -> Result<Method> {
+        let (mut definition, mut parameters) = (None, None);
+        // SAFETY: valid out-parameters; the output signature is optional.
+        unsafe {
+            self.services.GetObject(
+                &BSTR::from(class),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                Some(&mut definition),
+                None,
+            )?;
+            definition.ok_or_else(Error::empty)?.GetMethod(
+                &HSTRING::from(name),
+                0,
+                &mut parameters,
+                null_mut(),
+            )?;
+        }
+        Ok(Method {
+            services: self.services.clone(),
+            name: BSTR::from(name),
+            parameters: parameters.ok_or_else(Error::empty)?,
+        })
+    }
+}
+
+/// A WMI method with input parameters, callable on any instance of its class.
+struct Method {
+    services: IWbemServices,
+    name: BSTR,
+    parameters: IWbemClassObject,
+}
+
+impl Method {
+    fn input(&self, args: &[(&str, VARIANT)]) -> Result<IWbemClassObject> {
+        // SAFETY: plain COM calls; every argument outlives them.
+        unsafe {
+            let input = self.parameters.SpawnInstance(0)?;
+            for (name, value) in args {
+                input.Put(&HSTRING::from(*name), 0, value, 0)?;
+            }
+            Ok(input)
+        }
+    }
+
+    fn call(&self, path: &BSTR, args: &[(&str, VARIANT)]) -> Result<Option<IWbemClassObject>> {
+        let input = self.input(args)?;
+        let mut reply = None;
+        // SAFETY: plain COM call; every argument outlives it.
+        unsafe {
+            self.services.ExecMethod(
+                path,
+                &self.name,
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                &input,
+                Some(&mut reply),
+                None,
+            )?;
+        }
+        Ok(reply)
+    }
+}
+
+fn get(object: &IWbemClassObject, name: &str) -> Result<VARIANT> {
+    let mut value = VARIANT::default();
+    // SAFETY: valid out-parameter.
+    unsafe { object.Get(&HSTRING::from(name), 0, &mut value, None, None)? };
+    Ok(value)
+}
+
+fn text(object: &IWbemClassObject, name: &str) -> Result<String> {
+    let value = get(object, name)?;
+    // SAFETY: the string is only read if the type tag says it is one.
+    unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt != VT_BSTR {
+            return Err(Error::from_hresult(HRESULT(WBEM_E_TYPE_MISMATCH.0)));
+        }
+        Ok(inner.Anonymous.bstrVal.to_string())
+    }
+}
+
+/// Copies a `uint8[]` property; any other type is empty.
+fn bytes(value: &VARIANT) -> Result<Vec<u8>> {
+    // SAFETY: the type tag is checked before the array is read, and the data pointer is only used
+    // while the array is locked.
+    unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt.0 != VT_ARRAY.0 | VT_UI1.0 || inner.Anonymous.parray.is_null() {
+            return Ok(Vec::new());
+        }
+        let array = inner.Anonymous.parray;
+        let count = SafeArrayGetUBound(array, 1)? - SafeArrayGetLBound(array, 1)? + 1;
+        let mut data: *mut c_void = null_mut();
+        SafeArrayAccessData(array, &mut data)?;
+        let out = if count > 0 {
+            std::slice::from_raw_parts(data.cast::<u8>(), count as usize).to_vec()
+        } else {
+            Vec::new()
+        };
+        SafeArrayUnaccessData(array)?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wmi_and_display_config_names_match() {
+        let path =
+            r"\\?\DISPLAY#ABC1234#4&1a2b&0&UID8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let instance = instance_from_device_path(path);
+        assert_eq!(instance, r"DISPLAY\ABC1234\4&1A2B&0&UID8388688");
+        assert_eq!(
+            instance_from_wmi(r"DISPLAY\ABC1234\4&1a2b&0&UID8388688_0"),
+            instance
+        );
+        assert_ne!(
+            instance_from_wmi(r"DISPLAY\ABC1234\4&1a2b&0&UID8388689_0"),
+            instance
+        );
+    }
+
+    #[test]
+    fn only_a_numeric_suffix_is_dropped() {
+        assert_eq!(instance_from_wmi(r"DISPLAY\A_B\1_12"), r"DISPLAY\A_B\1");
+        assert_eq!(instance_from_wmi(r"DISPLAY\A_B"), r"DISPLAY\A_B");
+    }
+
+    #[test]
+    fn levels_snap_to_supported_steps() {
+        assert_eq!(nearest(&[0, 10, 40, 100], 30), 40);
+        assert_eq!(nearest(&[0, 10, 40, 100], 100), 100);
+        assert_eq!(nearest(&[5, 50], 0), 5);
+        assert_eq!(nearest(&[], 37), 37);
+    }
+
+    /// Windows registers the class on desktops too, so its signature can be checked without a panel.
+    #[test]
+    #[ignore = "needs the WMI service"]
+    fn brightness_arguments_fit_the_signature() {
+        let wmi = Wmi::connect().unwrap();
+        let method = wmi
+            .method("WmiMonitorBrightnessMethods", "WmiSetBrightness")
+            .unwrap();
+        let input = method.input(&brightness_args(42)).unwrap();
+        assert_eq!(
+            u32::try_from(&get(&input, "Brightness").unwrap()).unwrap(),
+            42
+        );
+        assert_eq!(u32::try_from(&get(&input, "Timeout").unwrap()).unwrap(), 1);
+    }
+
+    /// Exercises the same query, method-call and array code as a laptop panel, but only reads the
+    /// EDID, so it also works on desktops: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs a connected monitor"]
+    fn reads_edid_through_a_wmi_method() {
+        let wmi = Wmi::connect().unwrap();
+        let class = "WmiMonitorDescriptorMethods";
+        let method = wmi.method(class, "WmiGetMonitorRawEEdidV1Block").unwrap();
+        let monitor = wmi.instances(class).unwrap().remove(0);
+        let path = BSTR::from(text(&monitor, "__PATH").unwrap());
+        let reply = method
+            .call(&path, &[("BlockId", VARIANT::from(0u8))])
+            .unwrap()
+            .unwrap();
+        let edid = bytes(&get(&reply, "BlockContent").unwrap()).unwrap();
+        assert_eq!(edid.len(), 128);
+        assert_eq!(edid[..8], [0, 255, 255, 255, 255, 255, 255, 0]);
+    }
+}
