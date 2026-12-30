@@ -1,9 +1,15 @@
 //! Backlight of built-in (laptop) panels, which Windows exposes over WMI instead of DDC/CI.
+//!
+//! WMI calls can hang in a driver and most have no timeout, so the app makes them all on a thread
+//! of their own. Nothing here blocks the caller for longer than it asks for.
 
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
+use windows::Win32::Foundation::ERROR_TIMEOUT;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
@@ -16,8 +22,9 @@ use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_UI1};
 use windows::Win32::System::Wmi::*;
 use windows::core::{BSTR, Error, HRESULT, HSTRING, Result};
 
-/// Bounds each wait, so a stuck WMI provider cannot block the brightness thread for good.
-const QUERY_TIMEOUT_MS: i32 = 2000;
+/// Bounds each wait for a query result. Generous, since the provider can start slowly after boot and
+/// only the WMI thread waits.
+const QUERY_TIMEOUT_MS: i32 = 30_000;
 
 pub struct Panel {
     /// PnP instance, comparable with [`instance_from_device_path`].
@@ -26,16 +33,177 @@ pub struct Panel {
     pub level: u8,
     /// The percentages the panel supports.
     steps: Vec<u8>,
-    path: BSTR,
-    set_brightness: Rc<Method>,
+    path: String,
 }
 
 impl Panel {
-    pub fn set(&self, percent: u8) -> Result<()> {
-        let level = nearest(&self.steps, percent);
-        self.set_brightness
-            .call(&self.path, &brightness_args(level))
-            .map(drop)
+    /// Queues the change for the WMI thread.
+    pub fn set(&self, percent: u8) {
+        if let Some(service) = SERVICE.get() {
+            service.set(&self.path, nearest(&self.steps, percent));
+        }
+    }
+}
+
+/// The outcome of a scan.
+#[derive(Default)]
+pub struct Found {
+    pub panels: Vec<Panel>,
+    /// Why instances were left out.
+    pub skipped: Vec<Error>,
+}
+
+impl Found {
+    /// One unreadable instance does not cost the others.
+    fn collect(results: impl IntoIterator<Item = Result<Panel>>) -> Self {
+        let mut found = Self::default();
+        for result in results {
+            match result {
+                Ok(panel) => found.panels.push(panel),
+                Err(e) => found.skipped.push(e),
+            }
+        }
+        found
+    }
+}
+
+static SERVICE: OnceLock<Service> = OnceLock::new();
+
+/// Scans on the WMI thread and waits up to `wait`. `None` means the scan is still running: `on_late`
+/// is called from the WMI thread once its result is ready, and the next call returns that result.
+/// The first call's `on_late` stays in use.
+pub fn panels(wait: Duration, on_late: fn()) -> Option<Result<Found>> {
+    SERVICE
+        .get_or_init(|| Service::start(WmiProvider::default, on_late))
+        .scan(wait)
+}
+
+/// What the WMI thread runs; tests replace it.
+trait Provider {
+    fn scan(&mut self) -> Result<Found>;
+    fn set(&mut self, path: &str, level: u8);
+}
+
+#[derive(Default)]
+struct WmiProvider {
+    set_brightness: Option<Method>,
+}
+
+impl Provider for WmiProvider {
+    fn scan(&mut self) -> Result<Found> {
+        let (found, method) = query()?;
+        if method.is_some() {
+            self.set_brightness = method;
+        }
+        Ok(found)
+    }
+
+    fn set(&mut self, path: &str, level: u8) {
+        if let Some(method) = &self.set_brightness {
+            let _ = method.call(&BSTR::from(path), &brightness_args(level));
+        }
+    }
+}
+
+enum Job {
+    Scan,
+    Set { path: String, level: u8 },
+}
+
+enum Scan {
+    Idle,
+    /// `late`: the caller gave up waiting.
+    Running {
+        late: bool,
+    },
+    Done(Result<Found>),
+}
+
+#[derive(Clone)]
+struct Slot(Arc<(Mutex<Scan>, Condvar)>);
+
+impl Slot {
+    fn lock(&self) -> MutexGuard<'_, Scan> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct Service {
+    jobs: Sender<Job>,
+    slot: Slot,
+}
+
+impl Service {
+    fn start<P: Provider>(provider: impl FnOnce() -> P + Send + 'static, on_late: fn()) -> Self {
+        let (jobs, queue) = channel();
+        let slot = Slot(Arc::new((Mutex::new(Scan::Idle), Condvar::new())));
+        let thread_slot = slot.clone();
+        std::thread::spawn(move || serve(provider(), &queue, &thread_slot, on_late));
+        Self { jobs, slot }
+    }
+
+    fn scan(&self, wait: Duration) -> Option<Result<Found>> {
+        let mut scan = self.slot.lock();
+        match &*scan {
+            // Already waited for in vain; a stuck provider must not cost the wait every time.
+            Scan::Running { .. } => return None,
+            Scan::Idle => {
+                *scan = Scan::Running { late: false };
+                let _ = self.jobs.send(Job::Scan);
+                let running = |s: &mut Scan| matches!(s, Scan::Running { .. });
+                scan = match self.slot.0.1.wait_timeout_while(scan, wait, running) {
+                    Ok((guard, _)) => guard,
+                    Err(e) => e.into_inner().0,
+                };
+            }
+            Scan::Done(_) => {}
+        }
+        match std::mem::replace(&mut *scan, Scan::Idle) {
+            Scan::Done(result) => Some(result),
+            _ => {
+                *scan = Scan::Running { late: true };
+                None
+            }
+        }
+    }
+
+    fn set(&self, path: &str, level: u8) {
+        let _ = self.jobs.send(Job::Set {
+            path: path.to_owned(),
+            level,
+        });
+    }
+}
+
+/// Levels queued while a call is in flight collapse into the newest one per panel.
+fn serve(mut provider: impl Provider, queue: &Receiver<Job>, slot: &Slot, on_late: fn()) {
+    fn flush(provider: &mut impl Provider, levels: &mut Vec<(String, u8)>) {
+        for (path, level) in levels.drain(..) {
+            provider.set(&path, level);
+        }
+    }
+
+    let mut levels: Vec<(String, u8)> = Vec::new();
+    while let Ok(first) = queue.recv() {
+        for job in std::iter::once(first).chain(queue.try_iter()) {
+            match job {
+                Job::Set { path, level } => {
+                    levels.retain(|(p, _)| *p != path);
+                    levels.push((path, level));
+                }
+                Job::Scan => {
+                    // The scan has to see the levels set before it.
+                    flush(&mut provider, &mut levels);
+                    let result = provider.scan();
+                    let before = std::mem::replace(&mut *slot.lock(), Scan::Done(result));
+                    slot.0.1.notify_all();
+                    if matches!(before, Scan::Running { late: true }) {
+                        on_late();
+                    }
+                }
+            }
+        }
+        flush(&mut provider, &mut levels);
     }
 }
 
@@ -47,44 +215,52 @@ fn brightness_args(level: u8) -> [(&'static str, VARIANT); 2] {
     ]
 }
 
-/// The built-in panels with a controllable backlight. PCs without one report "not supported" or
-/// an unknown class, which is an empty list here.
-pub fn panels() -> Result<Vec<Panel>> {
+/// The built-in panels with a controllable backlight, scanned on the calling thread without an
+/// overall time limit. For the probe example; the app uses [`panels`].
+#[allow(dead_code)]
+pub fn scan() -> Result<Found> {
+    query().map(|(found, _)| found)
+}
+
+/// The panels and the method that sets their level. PCs without a panel report "not supported" or
+/// an unknown class, which is an empty result here.
+fn query() -> Result<(Found, Option<Method>)> {
     let wmi = Wmi::connect()?;
     let states = match wmi.instances("WmiMonitorBrightness") {
         Ok(states) if !states.is_empty() => states,
-        Ok(_) => return Ok(Vec::new()),
-        Err(e) if is_absent(&e) => return Ok(Vec::new()),
+        Ok(_) => return Ok(Default::default()),
+        Err(e) if is_absent(&e) => return Ok(Default::default()),
         Err(e) => return Err(e),
     };
-    let set_brightness = Rc::new(wmi.method("WmiMonitorBrightnessMethods", "WmiSetBrightness")?);
-    let mut paths = Vec::new();
+    let method = wmi.method("WmiMonitorBrightnessMethods", "WmiSetBrightness")?;
+    let (mut paths, mut unreadable) = (Vec::new(), Vec::new());
     for object in wmi.instances("WmiMonitorBrightnessMethods")? {
-        paths.push((
-            text(&object, "InstanceName")?,
-            BSTR::from(text(&object, "__PATH")?),
-        ));
+        match text(&object, "InstanceName").and_then(|n| Ok((n, text(&object, "__PATH")?))) {
+            Ok(entry) => paths.push(entry),
+            Err(e) => unreadable.push(e),
+        }
     }
+    let mut found = Found::collect(states.iter().filter_map(|s| panel(s, &paths).transpose()));
+    found.skipped.append(&mut unreadable);
+    Ok((found, Some(method)))
+}
 
-    let mut out = Vec::new();
-    for state in states {
-        let name = text(&state, "InstanceName")?;
-        let Some((_, path)) = paths.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
-            continue;
-        };
-        let level = u32::try_from(&get(&state, "CurrentBrightness")?)?;
-        let count = u32::try_from(&get(&state, "Levels")?)?;
-        let mut steps = bytes(&get(&state, "Level")?)?;
-        steps.truncate(count as usize);
-        out.push(Panel {
-            instance: instance_from_wmi(&name),
-            level: level.min(100) as u8,
-            steps,
-            path: path.clone(),
-            set_brightness: set_brightness.clone(),
-        });
-    }
-    Ok(out)
+/// `None` if the instance has no methods object to set its level with.
+fn panel(state: &IWbemClassObject, paths: &[(String, String)]) -> Result<Option<Panel>> {
+    let name = text(state, "InstanceName")?;
+    let Some((_, path)) = paths.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
+        return Ok(None);
+    };
+    let level = u32::try_from(&get(state, "CurrentBrightness")?)?;
+    let count = u32::try_from(&get(state, "Levels")?)?;
+    let mut steps = bytes(&get(state, "Level")?)?;
+    steps.truncate(count as usize);
+    Ok(Some(Panel {
+        instance: instance_from_wmi(&name),
+        level: level.min(100) as u8,
+        steps,
+        path: path.clone(),
+    }))
 }
 
 fn is_absent(error: &Error) -> bool {
@@ -128,7 +304,7 @@ impl Wmi {
     /// Connects to `root\wmi`, initializing COM for this thread on first use.
     fn connect() -> Result<Self> {
         thread_local! {
-            // Never undone: the thread that drives the monitors lives as long as the process.
+            // Never undone: the WMI thread lives as long as the process.
             // A failure (another apartment type) still leaves COM usable.
             // SAFETY: no preconditions.
             static COM: () = { let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }; };
@@ -176,8 +352,8 @@ impl Wmi {
         loop {
             let (mut row, mut returned) = ([None], 0);
             // SAFETY: `row` and `returned` are valid out-parameters.
-            unsafe { rows.Next(QUERY_TIMEOUT_MS, &mut row, &mut returned) }.ok()?;
-            // Nothing returned: the end, or the timeout.
+            let status = unsafe { rows.Next(QUERY_TIMEOUT_MS, &mut row, &mut returned) };
+            check_next(status)?;
             let [Some(object)] = row else { return Ok(out) };
             out.push(object);
         }
@@ -207,6 +383,14 @@ impl Wmi {
             parameters: parameters.ok_or_else(Error::empty)?,
         })
     }
+}
+
+/// `Next` reports a timeout as a success without a row, which would pass for the end of the rows.
+fn check_next(status: HRESULT) -> Result<()> {
+    if status.0 == WBEM_S_TIMEDOUT.0 {
+        return Err(Error::from_hresult(ERROR_TIMEOUT.to_hresult()));
+    }
+    status.ok()
 }
 
 /// A WMI method with input parameters, callable on any instance of its class.
@@ -292,6 +476,113 @@ fn bytes(value: &VARIANT) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// Each scan and each `set` waits for a message from the test, like a driver that hangs.
+    struct Gated {
+        gate: Receiver<()>,
+        log: Sender<(String, u8)>,
+    }
+
+    impl Provider for Gated {
+        fn scan(&mut self) -> Result<Found> {
+            let _ = self.gate.recv();
+            Ok(Found::collect([Ok(fake_panel("scanned"))]))
+        }
+
+        fn set(&mut self, path: &str, level: u8) {
+            let _ = self.log.send((path.to_owned(), level));
+            let _ = self.gate.recv();
+        }
+    }
+
+    fn fake_panel(instance: &str) -> Panel {
+        Panel {
+            instance: instance.to_owned(),
+            level: 50,
+            steps: Vec::new(),
+            path: String::new(),
+        }
+    }
+
+    fn gated(on_late: fn()) -> (Service, Sender<()>, Receiver<(String, u8)>) {
+        let (open, gate) = channel();
+        let (log, calls) = channel();
+        (
+            Service::start(move || Gated { gate, log }, on_late),
+            open,
+            calls,
+        )
+    }
+
+    #[test]
+    fn a_stuck_scan_is_given_up_and_delivered_late() {
+        static LATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+        let (service, open, _calls) = gated(|| {
+            *LATE.0.lock().unwrap() = true;
+            LATE.1.notify_all();
+        });
+        assert!(service.scan(Duration::ZERO).is_none());
+        // Would sit out the whole wait if it waited for the stuck scan again.
+        assert!(service.scan(Duration::MAX).is_none());
+
+        open.send(()).unwrap();
+        let late = LATE.0.lock().unwrap();
+        let (late, _) = LATE.1.wait_timeout_while(late, LONG, |l| !*l).unwrap();
+        assert!(*late, "the caller is told about the late result");
+        let found = service.scan(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(found.panels[0].instance, "scanned");
+    }
+
+    #[test]
+    fn a_scan_in_time_is_not_reported_as_late() {
+        static LATE: AtomicUsize = AtomicUsize::new(0);
+        let (service, open, _calls) = gated(|| {
+            LATE.fetch_add(1, Ordering::SeqCst);
+        });
+        for _ in 0..2 {
+            open.send(()).unwrap();
+            assert!(service.scan(LONG).unwrap().is_ok());
+        }
+        assert_eq!(LATE.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_stuck_set_does_not_block_and_later_levels_collapse() {
+        let (service, open, calls) = gated(|| {});
+        service.set("a", 1);
+        assert_eq!(calls.recv_timeout(LONG).unwrap(), ("a".to_owned(), 1));
+        // The provider now hangs in that call.
+        for level in 2..=9 {
+            service.set("a", level);
+        }
+        service.set("b", 5);
+        for _ in 0..3 {
+            open.send(()).unwrap();
+        }
+        assert_eq!(calls.recv_timeout(LONG).unwrap(), ("a".to_owned(), 9));
+        assert_eq!(calls.recv_timeout(LONG).unwrap(), ("b".to_owned(), 5));
+    }
+
+    #[test]
+    fn a_query_timeout_is_an_error() {
+        assert!(check_next(HRESULT(WBEM_S_TIMEDOUT.0)).is_err());
+        assert!(check_next(HRESULT(WBEM_S_FALSE.0)).is_ok(), "end of rows");
+        assert!(check_next(HRESULT(0)).is_ok());
+        assert!(check_next(HRESULT(WBEM_E_PROVIDER_FAILURE.0)).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_instance_keeps_the_other_panels() {
+        let bad = || Error::from_hresult(HRESULT(WBEM_E_TYPE_MISMATCH.0));
+        let found = Found::collect([Err(bad()), Ok(fake_panel("good"))]);
+        assert_eq!(found.panels.len(), 1);
+        assert_eq!(found.panels[0].instance, "good");
+        assert_eq!(found.skipped.len(), 1);
+    }
 
     #[test]
     fn wmi_and_display_config_names_match() {

@@ -15,6 +15,8 @@ use rune::{App, AppHandle, CpuFirst, Tray, TrayEvent, TrayItem, TraySpec, Window
 pub enum Command {
     /// Re-scan monitors and report the current level to the popup.
     Refresh,
+    /// A slow scan for built-in panels has finished.
+    PanelsReady,
     Set(u8),
 }
 
@@ -161,21 +163,31 @@ fn on_tray(event: TrayEvent) {
     }
 }
 
+/// How long built-in panels may hold up the other monitors. WMI normally answers well within this;
+/// panels that take longer join through `Command::PanelsReady`.
+const PANEL_WAIT: Duration = Duration::from_millis(300);
+
 /// Owns the monitor handles. DDC/CI writes take tens of milliseconds, so everything queued while
 /// one is in flight collapses into the newest value and the UI never waits.
 fn brightness_worker(commands: Receiver<Command>) {
     let mut monitors = Vec::new();
+    // The level chosen since the popup opened, for panels that turn up after it was set.
+    let mut chosen = None;
     while let Ok(first) = commands.recv() {
-        let (mut refresh, mut level) = (false, None);
+        let (mut refresh, mut late, mut level) = (false, false, None);
         for command in std::iter::once(first).chain(commands.try_iter()) {
             match command {
-                Command::Refresh => refresh = true,
-                Command::Set(value) => level = Some(value),
+                Command::Refresh => (refresh, chosen) = (true, None),
+                Command::PanelsReady => (refresh, late) = (true, true),
+                Command::Set(value) => (level, chosen) = (Some(value), Some(value)),
             }
+        }
+        if late {
+            level = level.or(chosen);
         }
         if refresh || monitors.is_empty() {
             monitors.clear();
-            monitors = display::enumerate();
+            monitors = display::enumerate(PANEL_WAIT, || send(Command::PanelsReady));
             if refresh {
                 report(&monitors);
             }

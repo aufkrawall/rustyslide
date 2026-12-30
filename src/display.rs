@@ -7,6 +7,7 @@ pub mod backlight;
 
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use windows_sys::Win32::Devices::Display::*;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LPARAM, LUID, RECT};
@@ -91,9 +92,7 @@ impl Monitor {
                 // SAFETY: the handle stays open until `Drop`.
                 unsafe { SetVCPFeature(handle.hPhysicalMonitor, VCP_BRIGHTNESS, value) };
             }
-            Target::Backlight(panel) => {
-                let _ = panel.set(percent);
-            }
+            Target::Backlight(panel) => panel.set(percent),
         }
         self.level = percent;
     }
@@ -124,6 +123,8 @@ pub struct ActivePath {
     id: u32,
     /// PnP instance of the display, empty if unknown.
     pub instance: String,
+    /// Connected like a laptop panel.
+    internal: bool,
     /// SDR content brightness, if the display is in HDR mode.
     hdr_level: Option<u8>,
 }
@@ -178,6 +179,13 @@ pub fn active_paths() -> Vec<ActivePath> {
                 adapter,
                 id,
                 instance: instance(adapter, id),
+                internal: matches!(
+                    path.targetInfo.outputTechnology,
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+                ),
                 hdr_level: hdr_level(adapter, id),
             })
         })
@@ -254,7 +262,10 @@ unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data:
 
 /// Every monitor whose brightness can be driven, with its current level. Slow (DDC/CI reads take
 /// tens of milliseconds), so call off the UI thread.
-pub fn enumerate() -> Vec<Monitor> {
+///
+/// Built-in panels are left out if WMI takes longer than `panel_wait`; `on_late` is then called
+/// once another `enumerate` would include them.
+pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
     let mut handles: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback only runs during this call.
     unsafe {
@@ -267,7 +278,11 @@ pub fn enumerate() -> Vec<Monitor> {
     };
     let paths = active_paths();
     // An error leaves the external monitors usable; the probe example prints it.
-    let mut panels = backlight::panels().unwrap_or_default();
+    let scan = backlight::panels(panel_wait, on_late);
+    let panels_pending = scan.is_none();
+    let mut panels = scan
+        .and_then(Result::ok)
+        .map_or_else(Vec::new, |found| found.panels);
     let mut out = Vec::new();
     for monitor in handles {
         // SAFETY: POD, sized below.
@@ -289,6 +304,9 @@ pub fn enumerate() -> Vec<Monitor> {
                     level: panel.level,
                     target: Target::Backlight(panel),
                 });
+                handled += 1;
+            } else if panels_pending && path.internal {
+                // Its backlight may still turn up; do not move the SDR content brightness instead.
                 handled += 1;
             } else if let Some(level) = path.hdr_level {
                 out.push(Monitor {

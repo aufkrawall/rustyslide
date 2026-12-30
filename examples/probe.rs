@@ -5,7 +5,7 @@ mod display;
 
 fn main() {
     let started = std::time::Instant::now();
-    let monitors = display::enumerate();
+    let monitors = display::enumerate(std::time::Duration::from_secs(60), || {});
     println!(
         "{} controllable monitor(s) in {:?}",
         monitors.len(),
@@ -25,12 +25,15 @@ fn main() {
     for path in display::active_paths() {
         println!("active display: {}", path.instance);
     }
-    match display::backlight::panels() {
-        Ok(panels) => {
-            for panel in &panels {
+    match display::backlight::scan() {
+        Ok(found) => {
+            for panel in &found.panels {
                 println!("WMI panel: {}, level {}", panel.instance, panel.level);
             }
-            println!("{} WMI panel(s)", panels.len());
+            for e in &found.skipped {
+                println!("WMI panel skipped: {e}");
+            }
+            println!("{} WMI panel(s)", found.panels.len());
         }
         Err(e) => println!("WMI error: {e}"),
     }
