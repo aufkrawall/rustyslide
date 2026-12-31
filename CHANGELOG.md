@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- **Blocked panel scans:** a deferred request whose panel leaves the display topology while its
+  WMI scan is still blocked is reported as unanswered, so the popup stops ignoring readings.
 - **Abandoned panel requests:** a request deferred for a panel whose scan finishes without it is
   reported as unanswered when no other display took it, so the popup stops ignoring readings.
 - **WMI output detection:** an unexpected failure inspecting a method's output signature is

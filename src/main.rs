@@ -5,7 +5,7 @@ mod icon;
 mod ui;
 mod win;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
@@ -295,16 +295,44 @@ impl DeferredPanels {
                 writes.push((instance, (level, revision)));
             }
         }
-        let mut abandoned: Vec<u64> = std::mem::take(&mut self.0)
+        let kept: Vec<u64> = writes.iter().map(|(_, (_, revision))| *revision).collect();
+        let candidates: Vec<(u64, bool)> = std::mem::take(&mut self.0)
             .into_iter()
-            .filter(|(_, (_, revision, answered))| {
-                !answered && !writes.iter().any(|(_, (_, r))| *r == *revision)
-            })
-            .map(|(_, (_, revision, _))| revision)
+            .map(|(_, (_, revision, answered))| (revision, answered))
+            .collect();
+        (writes, Self::abandoned(candidates, &kept))
+    }
+
+    /// Drops entries whose panel left the display topology while its scan is still pending,
+    /// and returns the revisions to report as unanswered.
+    fn prune(&mut self, live: &HashSet<String>) -> Vec<u64> {
+        let kept: Vec<u64> = self
+            .0
+            .iter()
+            .filter(|(instance, _)| live.contains(*instance))
+            .map(|(_, (_, revision, _))| *revision)
+            .collect();
+        let orphaned: Vec<(u64, bool)> = self
+            .0
+            .iter()
+            .filter(|(instance, _)| !live.contains(*instance))
+            .map(|(_, (_, revision, answered))| (*revision, *answered))
+            .collect();
+        self.0.retain(|instance, _| live.contains(instance));
+        Self::abandoned(orphaned, &kept)
+    }
+
+    /// Revisions among `candidates` that no kept entry answers: unanswered ones whose revision
+    /// no kept entry shares.
+    fn abandoned(candidates: Vec<(u64, bool)>, kept: &[u64]) -> Vec<u64> {
+        let mut abandoned: Vec<u64> = candidates
+            .into_iter()
+            .filter(|(revision, answered)| !answered && !kept.contains(revision))
+            .map(|(revision, _)| revision)
             .collect();
         abandoned.sort_unstable();
         abandoned.dedup();
-        (writes, abandoned)
+        abandoned
     }
 }
 
@@ -451,6 +479,20 @@ fn brightness_worker(commands: Receiver<Command>) {
                         // The panel never materialized and no other display took the request.
                         notify_unanswered(revision);
                     }
+                }
+                // A deferred panel that left the display topology can never materialize while
+                // its scan is still pending; report it instead of waiting forever.
+                let live: HashSet<String> = pending_panels
+                    .iter()
+                    .cloned()
+                    .chain(
+                        monitors
+                            .iter()
+                            .filter_map(|m| m.panel_instance().map(str::to_owned)),
+                    )
+                    .collect();
+                for revision in deferred.prune(&live) {
+                    notify_unanswered(revision);
                 }
             }
             if let Some((level, revision)) = batch.level {
@@ -720,6 +762,25 @@ mod tests {
         let (writes, abandoned) = deferred.finish(["a".into()]);
         assert_eq!(writes, vec![("a".into(), (60, 9))]);
         assert!(abandoned.is_empty());
+    }
+
+    #[test]
+    fn a_deferred_panel_that_left_the_topology_is_reported_while_the_scan_is_blocked() {
+        let mut deferred = DeferredPanels::default();
+        let live: HashSet<String> = ["panel".into()].into_iter().collect();
+        // The panel is still connected and its scan pending: the request keeps waiting.
+        deferred.remember(&["panel".into()], 100, 7, false);
+        assert!(deferred.prune(&live).is_empty());
+        // The panel leaves the topology while the scan stays blocked: the request is reported.
+        assert_eq!(deferred.prune(&HashSet::new()), vec![7]);
+        // A request another display already took is not reported again.
+        deferred.remember(&["panel".into()], 100, 8, true);
+        assert!(deferred.prune(&HashSet::new()).is_empty());
+        // A revision a live sibling entry still answers is not reported.
+        deferred.remember(&["a".into(), "b".into()], 60, 9, false);
+        let live: HashSet<String> = ["a".into()].into_iter().collect();
+        assert!(deferred.prune(&live).is_empty());
+        assert_eq!(deferred.finish(["a".into()]).0, vec![("a".into(), (60, 9))]);
     }
 
     #[test]
