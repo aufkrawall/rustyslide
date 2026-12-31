@@ -6,11 +6,13 @@ and the script fails if any of them still shows up.
 #>
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+. (Join-Path $PSScriptRoot 'package-helpers.ps1')
 
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $target = 'x86_64-pc-windows-msvc'
 $cargoHome = $env:CARGO_HOME ? $env:CARGO_HOME : (Join-Path $env:USERPROFILE '.cargo')
+$metadata = cargo metadata --format-version 1 --locked --filter-platform $target | ConvertFrom-Json
 
 # Later remaps win, so the more specific folders come last. The CRT is linked statically so the
 # exe runs without the Visual C++ redistributable.
@@ -22,22 +24,12 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
 ) -join [char]0x1f
 cargo build --release --locked --target $target
 
-$exe = Join-Path $root "target/$target/release/rustyslide.exe"
+$exe = Get-ReleaseExecutable $metadata $target
 $bytes = [IO.File]::ReadAllBytes($exe)
-$views = @(
-    [Text.Encoding]::Latin1.GetString($bytes)
-    [Text.Encoding]::Unicode.GetString($bytes)
-    [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
-)
-foreach ($needle in @($env:USERPROFILE, $root, $cargoHome, "\$env:USERNAME\", "/$env:USERNAME/")) {
-    foreach ($view in $views) {
-        if ($view.Contains($needle, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "The exe contains a local path or user name (match $($needle.Length) chars long)."
-        }
-    }
+if (Test-LocalPathLeak $bytes @($env:USERPROFILE, $root, $cargoHome, "\$env:USERNAME\", "/$env:USERNAME/")) {
+    throw 'The exe contains a local path or user name.'
 }
 
-$metadata = cargo metadata --format-version 1 --locked --filter-platform $target | ConvertFrom-Json
 $packages = @{}
 foreach ($p in $metadata.packages) { $packages[$p.id] = $p }
 $nodes = @{}
