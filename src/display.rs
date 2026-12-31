@@ -83,6 +83,15 @@ impl Monitor {
         }
     }
 
+    /// The percentages this display can hold; empty when every percent works.
+    pub fn steps(&self) -> Vec<u8> {
+        match &self.target {
+            Target::Hdr { .. } => Vec::new(),
+            Target::Ddc { max, .. } => ddc_steps(*max),
+            Target::Backlight(panel) => panel.steps().to_vec(),
+        }
+    }
+
     /// Returns the applied level, or `None` when a WMI write is still in flight.
     pub fn set(
         &mut self,
@@ -307,6 +316,16 @@ fn ddc_to_percent(current: u32, max: u32) -> u8 {
 
 fn percent_to_ddc(percent: u8, max: u32) -> u32 {
     ((u64::from(percent) * u64::from(max) + 50) / 100) as u32
+}
+
+/// The percentages a DDC display with this maximum can hold: each requested percent rounded
+/// to the value a write actually applies. Fine ranges yield every percent.
+fn ddc_steps(max: u32) -> Vec<u8> {
+    let mut steps: Vec<u8> = (0..=100)
+        .map(|percent| ddc_to_percent(percent_to_ddc(percent, max), max))
+        .collect();
+    steps.dedup();
+    steps
 }
 
 fn is_hdr(adapter: LUID, id: u32) -> bool {
@@ -644,6 +663,16 @@ mod tests {
         assert_eq!(ddc_to_percent(u32::MAX / 2, u32::MAX), 50);
         assert_eq!(percent_to_ddc(100, u32::MAX), u32::MAX);
         assert_eq!(percent_to_ddc(50, 100), 50);
+    }
+
+    #[test]
+    fn ddc_steps_are_the_percents_a_write_can_hold() {
+        assert_eq!(ddc_steps(100), (0..=100).collect::<Vec<u8>>());
+        assert_eq!(
+            ddc_steps(10),
+            vec![0u8, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+        );
+        assert_eq!(ddc_steps(u32::MAX), (0..=100).collect::<Vec<u8>>());
     }
 
     #[test]

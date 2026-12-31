@@ -45,6 +45,11 @@ impl Panel {
             .ok_or_else(|| "WMI service unavailable".to_owned())?
             .set(&self.path, level, complete)
     }
+
+    /// The percentages the panel supports; empty when the list was unreadable.
+    pub fn steps(&self) -> &[u8] {
+        &self.steps
+    }
 }
 
 pub type WriteCallback = Box<dyn FnOnce(std::result::Result<u8, String>) + Send>;

@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- **Coarse brightness steps:** keyboard, wheel, and accessibility adjustments move between a
+  display's supported levels instead of requesting values that snap back to the current one.
 - **WMI brightness writes:** a provider that declares `WmiSetBrightness` without the documented
   return value no longer reports successful laptop-panel writes as failures.
 - **Brightness writes:** report failed DDC, HDR, and WMI writes and show supported laptop-panel

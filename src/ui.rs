@@ -35,6 +35,8 @@ pub struct State {
     mode: Mode,
     /// Set once the user moves the slider, so a slow monitor read cannot pull it back.
     touched: bool,
+    /// The percentages the display supports; empty when every percent works.
+    steps: Vec<u8>,
     /// The power button was clicked once and waits for the confirming click.
     armed: bool,
     wheel_remainder: f32,
@@ -51,6 +53,7 @@ impl State {
             level: 70,
             mode: Mode::Hdr,
             touched: false,
+            steps: Vec::new(),
             armed,
             wheel_remainder: 0.0,
             revision: 0,
@@ -59,8 +62,9 @@ impl State {
         }
     }
 
-    pub fn report(&mut self, level: Option<u8>, mode: Mode) {
+    pub fn report(&mut self, level: Option<u8>, mode: Mode, steps: Vec<u8>) {
         self.mode = mode;
+        self.steps = steps;
         if let (Some(level), false) = (level, self.touched) {
             self.level = level;
         }
@@ -138,8 +142,40 @@ impl State {
 
     fn step(&mut self, by: i32) {
         self.armed = false;
-        if self.mode != Mode::Loading && self.mode != Mode::None {
+        if by == 0 || self.mode == Mode::Loading || self.mode == Mode::None {
+            return;
+        }
+        if self.steps.is_empty() {
             self.set(i32::from(self.level).saturating_add(by));
+            return;
+        }
+        // A display with coarse steps moves between its supported levels, so a request
+        // cannot snap back to the level it started from.
+        let forward = by > 0;
+        let candidates: Vec<u8> = self
+            .steps
+            .iter()
+            .copied()
+            .filter(|&step| {
+                if forward {
+                    step > self.level
+                } else {
+                    step < self.level
+                }
+            })
+            .collect();
+        let count = by.unsigned_abs() as usize;
+        let target = if forward {
+            candidates.get(count - 1).or_else(|| candidates.last())
+        } else {
+            candidates
+                .iter()
+                .rev()
+                .nth(count - 1)
+                .or_else(|| candidates.first())
+        };
+        if let Some(&target) = target {
+            self.set(i32::from(target));
         }
     }
 
@@ -172,6 +208,7 @@ pub fn spec() -> AppSpec<State> {
                 level: 0,
                 mode: Mode::Loading,
                 touched: false,
+                steps: Vec::new(),
                 armed: false,
                 wheel_remainder: 0.0,
                 revision: 0,
@@ -418,7 +455,7 @@ mod tests {
     #[test]
     fn first_set_to_current_level_still_sends_command() {
         let mut s = state();
-        s.report(Some(70), Mode::Sdr);
+        s.report(Some(70), Mode::Sdr, vec![]);
         s.reopen();
         // Same value as currently displayed, but before a pending Refresh completes:
         // must still send Set(70) so hardware matches the user's choice.
@@ -426,7 +463,7 @@ mod tests {
         assert!(s.touched);
         // Subsequent identical moves while already touched must not spam commands.
         assert_eq!(s.apply_set(70), (false, None));
-        s.report(Some(30), Mode::Sdr);
+        s.report(Some(30), Mode::Sdr, vec![]);
         assert_eq!(s.level, 70);
     }
 
@@ -435,10 +472,41 @@ mod tests {
         let mut s = state();
         s.step(1);
         assert!(!s.touched);
-        s.report(Some(90), Mode::Sdr);
+        s.report(Some(90), Mode::Sdr, vec![]);
         assert_eq!(s.level, 90);
         s.step(1);
         assert_eq!(s.level, 91);
+    }
+
+    #[test]
+    fn coarse_steps_move_relative_input_between_supported_levels() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr, vec![50, 100]);
+        // A panel that only holds 50% and 100% snaps every request to one of them.
+        let snap = |requested: u8| if requested < 75 { 50 } else { 100 };
+        for _ in 0..5 {
+            s.step(1);
+            let applied = snap(s.level);
+            s.write_result(s.revision, Some(applied), false);
+        }
+        assert_eq!(
+            s.level, 100,
+            "repeated presses keep moving instead of snapping back"
+        );
+        s.step(-1);
+        assert_eq!(s.level, 50);
+        s.step(-1);
+        assert_eq!(s.level, 50, "already at the lowest supported level");
+    }
+
+    #[test]
+    fn multiple_steps_jump_to_the_extreme_when_steps_run_out() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr, vec![0, 50, 100]);
+        s.step(10);
+        assert_eq!(s.level, 100);
+        s.step(-10);
+        assert_eq!(s.level, 0);
     }
 
     #[test]
@@ -447,7 +515,7 @@ mod tests {
         assert_eq!(grab_offset(50, TRACK, centre + 9.0), 9.0);
         assert_eq!(grab_offset(50, TRACK, centre + 11.0), 0.0);
         let mut initial = state();
-        initial.report(Some(50), Mode::Sdr);
+        initial.report(Some(50), Mode::Sdr, vec![]);
         let mut rt = rune::Runtime::new(initial, view, (WIDTH, HEIGHT), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         let (x, y) = rt.find("slider").unwrap();
@@ -470,7 +538,7 @@ mod tests {
     #[test]
     fn wheel_accumulates_fractional_and_multiple_notches() {
         let mut s = state();
-        s.report(Some(50), Mode::Sdr);
+        s.report(Some(50), Mode::Sdr, vec![]);
         s.wheel(0.25);
         assert_eq!(s.level, 50);
         s.wheel(0.25);
@@ -482,7 +550,7 @@ mod tests {
         assert!(!s.armed);
 
         let mut initial = state();
-        initial.report(Some(50), Mode::Sdr);
+        initial.report(Some(50), Mode::Sdr, vec![]);
         let mut rt = rune::Runtime::new(initial, view, (WIDTH, HEIGHT), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         let mut wheel = WheelEvent::default();
@@ -504,7 +572,7 @@ mod tests {
     #[test]
     fn write_results_only_update_the_current_request() {
         let mut s = state();
-        s.report(Some(60), Mode::Sdr);
+        s.report(Some(60), Mode::Sdr, vec![]);
         s.set(37);
         let first = s.revision;
         s.set(80);
@@ -522,15 +590,15 @@ mod tests {
     #[test]
     fn topology_refresh_does_not_discard_a_newer_input() {
         let mut s = state();
-        s.report(Some(50), Mode::Sdr);
+        s.report(Some(50), Mode::Sdr, vec![]);
         s.set(60);
         let old = s.revision;
         s.set(70);
         s.topology_changed(old);
-        s.report(Some(20), Mode::Sdr);
+        s.report(Some(20), Mode::Sdr, vec![]);
         assert_eq!(s.level, 70);
         s.topology_changed(s.revision);
-        s.report(Some(30), Mode::Sdr);
+        s.report(Some(30), Mode::Sdr, vec![]);
         assert_eq!(s.level, 30);
     }
 
@@ -539,7 +607,7 @@ mod tests {
         use rune::rune_a11y::{Action, ActionData};
         use rune::{Env, Mods, Runtime};
         let mut initial = state();
-        initial.report(Some(50), Mode::Sdr);
+        initial.report(Some(50), Mode::Sdr, vec![]);
         let mut rt = Runtime::new(initial, view, (WIDTH, HEIGHT), Env::new(true, 1.0));
         rt.on_key = Some(on_key);
         rt.frame(0.0);

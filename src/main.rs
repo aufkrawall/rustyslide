@@ -492,6 +492,10 @@ fn notify_write(revision: u64, level: Option<u8>, failed: bool) {
 fn report(monitors: &[display::Monitor], unavailable: bool) {
     let Some(app) = APP.get() else { return };
     let current = monitors.first().map(|m| m.level);
+    let steps = monitors
+        .first()
+        .map(display::Monitor::steps)
+        .unwrap_or_default();
     let mode = match (
         monitors.iter().any(display::Monitor::is_hdr),
         monitors.iter().any(|m| !m.is_hdr()),
@@ -502,7 +506,7 @@ fn report(monitors: &[display::Monitor], unavailable: bool) {
         (false, false) => ui::Mode::None,
     };
     app.update(move |state, _| {
-        state.report(current, mode);
+        state.report(current, mode, steps);
         state.report_unavailable(unavailable);
     });
 }
