@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.0
+
+Laptop panel support and brightness sync fixes.
+
 ### New
 
 - **Laptop panels:** the slider now also sets the backlight of built-in panels, over WMI. Not yet
