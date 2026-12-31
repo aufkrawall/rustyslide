@@ -1,5 +1,10 @@
 # Recent work
 
+- 2026-12-31: Limited third-party cleanup kept Rune. Release notices now follow the normal,
+  non-proc-macro graph (48 packages), and `build-support/resource.rs` replaces `winresource`.
+  Verified with packaging regression tests, formatting, Clippy, 54 passing tests (2 hardware/WMI
+  tests ignored), and a release package whose version fields and 32x32 icon pixels match the
+  pre-change executable.
 - 2026-12-31: Fourth PR #1 review round: a deferred request whose panel leaves the display
   topology while its WMI scan stays blocked is now pruned and reported as unanswered (the scan
   never finishing previously retained the entry forever). DeferredPanels gained a prune pass over

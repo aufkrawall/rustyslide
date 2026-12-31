@@ -50,7 +50,9 @@ To uninstall, turn off "Start with Windows", choose "Exit" and delete the folder
     cargo build --release
 
 This needs the MSVC build tools with the Windows SDK, and a Rust compiler newer than 1.98 (built
-with nightly, December 2026). The result is `target\release\rustyslide.exe`.
+with nightly, December 2026). The result is `target\release\rustyslide.exe`. The build script finds
+`rc.exe` in the installed Windows SDK; set `RC_PATH` to the resource compiler's path to override
+discovery.
 
 `pwsh tools/package.ps1` builds the release zip and keeps local paths out of the exe.
 
