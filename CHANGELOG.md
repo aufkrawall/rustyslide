@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- **Popup reopen:** a write that completes after the popup was reopened still updates the
+  slider, and a monitor read taken before the write took effect cannot pull the level back.
 - **Coarse brightness steps:** keyboard, wheel, and accessibility adjustments move between a
   display's supported levels instead of requesting values that snap back to the current one.
 - **WMI brightness writes:** a provider that declares `WmiSetBrightness` without the documented

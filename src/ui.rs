@@ -35,6 +35,8 @@ pub struct State {
     mode: Mode,
     /// Set once the user moves the slider, so a slow monitor read cannot pull it back.
     touched: bool,
+    /// A requested write has not reported back yet, so reads must not pull its level back.
+    awaiting: bool,
     /// The percentages the display supports; empty when every percent works.
     steps: Vec<u8>,
     /// The power button was clicked once and waits for the confirming click.
@@ -53,6 +55,7 @@ impl State {
             level: 70,
             mode: Mode::Hdr,
             touched: false,
+            awaiting: false,
             steps: Vec::new(),
             armed,
             wheel_remainder: 0.0,
@@ -74,9 +77,10 @@ impl State {
         self.unavailable = unavailable;
     }
 
-    /// A new popup session: the next monitor read wins again.
+    /// A new popup session: the next monitor read wins again, unless a write is still in
+    /// flight — its completion, not a read taken before it took effect, then sets the level.
     pub fn reopen(&mut self) {
-        self.touched = false;
+        self.touched = self.awaiting;
         self.armed = false;
         self.wheel_remainder = 0.0;
         self.write_failed = false;
@@ -86,18 +90,21 @@ impl State {
 
     pub fn topology_changed(&mut self, revision: u64) {
         if self.revision == revision {
-            self.touched = false;
+            self.touched = self.awaiting;
             self.mode = Mode::Loading;
             self.write_failed = false;
         }
     }
 
     pub fn write_result(&mut self, revision: u64, level: Option<u8>, failed: bool) {
-        if self.touched && self.revision == revision {
+        // A completion for the newest request applies even after a reopen cleared `touched`;
+        // only superseded requests are ignored.
+        if self.revision == revision {
             if let Some(level) = level {
                 self.level = level;
             }
             self.write_failed |= failed;
+            self.awaiting = false;
         }
     }
 
@@ -131,6 +138,7 @@ impl State {
         let (changed, send) = self.apply_set(level);
         if let Some(level) = send {
             self.revision = self.revision.wrapping_add(1);
+            self.awaiting = true;
             self.write_failed = false;
             crate::send(crate::Command::Set {
                 level,
@@ -208,6 +216,7 @@ pub fn spec() -> AppSpec<State> {
                 level: 0,
                 mode: Mode::Loading,
                 touched: false,
+                awaiting: false,
                 steps: Vec::new(),
                 armed: false,
                 wheel_remainder: 0.0,
@@ -597,7 +606,44 @@ mod tests {
         s.topology_changed(old);
         s.report(Some(20), Mode::Sdr, vec![]);
         assert_eq!(s.level, 70);
+        // Once the newest write reports back, a matching refresh lets reads win again.
+        s.write_result(s.revision, Some(70), false);
         s.topology_changed(s.revision);
+        s.report(Some(30), Mode::Sdr, vec![]);
+        assert_eq!(s.level, 30);
+    }
+
+    #[test]
+    fn a_write_in_flight_survives_reopen_and_a_stale_read() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr, vec![]);
+        s.set(100);
+        let revision = s.revision;
+        // The popup reopens while the write is still on its way; the refresh reads the old
+        // level because the write has not taken effect yet.
+        s.reopen();
+        s.report(Some(50), Mode::Sdr, vec![]);
+        assert_eq!(
+            s.level, 100,
+            "a stale read must not pull back the requested level"
+        );
+        // The completion applies even though the reopen cleared `touched`.
+        s.write_result(revision, Some(100), false);
+        assert_eq!(s.level, 100);
+        assert!(!s.write_failed);
+        // Relative input starts from the confirmed level.
+        s.step(-1);
+        assert_eq!(s.level, 99);
+    }
+
+    #[test]
+    fn reopen_without_a_pending_write_lets_the_next_read_win() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr, vec![]);
+        s.set(100);
+        s.write_result(s.revision, Some(100), false);
+        s.reopen();
+        // Changed elsewhere while the popup was closed: the fresh read must show it.
         s.report(Some(30), Mode::Sdr, vec![]);
         assert_eq!(s.level, 30);
     }

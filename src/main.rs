@@ -381,8 +381,10 @@ fn brightness_worker(commands: Receiver<Command>) {
                             }
                         }
                     }
-                } else if latest && result.is_err() {
-                    notify_write(revision, None, true);
+                } else if latest {
+                    // The panel left the monitor list while its write was in flight; the
+                    // popup still learns the outcome so it cannot wait for it forever.
+                    notify_write(revision, None, result.is_err());
                 }
             }
             // A display can change before its window notification reaches us. Never write using
