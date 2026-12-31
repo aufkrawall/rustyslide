@@ -437,13 +437,9 @@ impl Wmi {
         }
         let parameters = parameters.ok_or_else(Error::empty)?;
         // Microsoft documents a numeric `ReturnValue`, but a provider can declare the method
-        // void; only a declared output is read back after a call.
-        let returns_value = output.is_some_and(|output| {
-            // SAFETY: plain COM call; the instance outlives the property read.
-            unsafe { output.SpawnInstance(0) }
-                .and_then(|instance| get(&instance, "ReturnValue"))
-                .is_ok()
-        });
+        // void; only a declared output is read back after a call, and a failed inspection is
+        // reported rather than read as a void method.
+        let returns_value = declares_return_value(output.as_ref())?;
         Ok(Method {
             services: self.services.clone(),
             name: BSTR::from(name),
@@ -501,6 +497,27 @@ impl Method {
     }
 }
 
+/// Whether a `ReturnValue` read declares the output: a found property means a status to check,
+/// a missing one means the method is void, and any other failure is reported rather than read
+/// as a void method.
+fn return_value_declared(read: Result<VARIANT>) -> Result<bool> {
+    match read {
+        Ok(_) => Ok(true),
+        Err(e) if e.code().0 == WBEM_E_NOT_FOUND.0 => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the method's output signature declares a `ReturnValue` to check after a call.
+fn declares_return_value(output: Option<&IWbemClassObject>) -> Result<bool> {
+    let Some(output) = output else {
+        return Ok(false);
+    };
+    // SAFETY: plain COM call; the instance outlives the property read.
+    let instance = unsafe { output.SpawnInstance(0) }?;
+    return_value_declared(get(&instance, "ReturnValue"))
+}
+
 fn get(object: &IWbemClassObject, name: &str) -> Result<VARIANT> {
     let mut value = VARIANT::default();
     // SAFETY: valid out-parameter.
@@ -548,6 +565,7 @@ mod tests {
     use super::*;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::Foundation::E_FAIL;
 
     const LONG: Duration = Duration::from_secs(30);
 
@@ -702,6 +720,22 @@ mod tests {
     }
 
     #[test]
+    fn output_detection_distinguishes_an_absent_return_value_from_a_failure() {
+        // A found ReturnValue property means a status to check...
+        assert!(return_value_declared(Ok(VARIANT::default())).unwrap());
+        // ...a missing one means the method is void...
+        assert!(
+            !return_value_declared(Err(Error::from_hresult(HRESULT(WBEM_E_NOT_FOUND.0)))).unwrap()
+        );
+        // ...and any other inspection failure must not be read as a void method.
+        assert!(
+            return_value_declared(Err(Error::from_hresult(HRESULT(WBEM_E_PROVIDER_FAILURE.0))))
+                .is_err()
+        );
+        assert!(return_value_declared(Err(Error::from_hresult(E_FAIL))).is_err());
+    }
+
+    #[test]
     fn a_query_timeout_is_an_error() {
         assert!(check_next(HRESULT(WBEM_S_TIMEDOUT.0)).is_err());
         assert!(check_next(HRESULT(WBEM_S_FALSE.0)).is_ok(), "end of rows");
@@ -762,7 +796,8 @@ mod tests {
             42
         );
         assert_eq!(u32::try_from(&get(&input, "Timeout").unwrap()).unwrap(), 1);
-        // The detected output must match an independent probe of the method definition.
+        // The stored detection must match the production check on an independently fetched
+        // output signature; the classification itself is unit-tested without COM.
         let (mut definition, mut output) = (None, None);
         // SAFETY: valid out-parameters.
         unsafe {
@@ -785,13 +820,10 @@ mod tests {
                 )
                 .unwrap();
         }
-        let declared = output.is_some_and(|output| {
-            // SAFETY: plain COM call; the instance outlives the property read.
-            unsafe { output.SpawnInstance(0) }
-                .and_then(|instance| get(&instance, "ReturnValue"))
-                .is_ok()
-        });
-        assert_eq!(method.returns_value, declared);
+        assert_eq!(
+            method.returns_value,
+            declares_return_value(output.as_ref()).unwrap()
+        );
     }
 
     /// Exercises the same query, method-call and array code as a laptop panel, but only reads the

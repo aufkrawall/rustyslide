@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- **WMI output detection:** an unexpected failure inspecting a method's output signature is
+  reported as an error instead of being read as a void method.
 - **Display disconnect mid-write:** when a written display disappears before its write
   completes, the popup re-syncs to a display that is present instead of keeping the
   disconnected display's requested level.
