@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Release license notices:** generate notices from Cargo's normal, non-proc-macro graph so
+  dev-only and compiler-only crates no longer inflate the release zip's third-party license list.
+
 ## 0.2.0
 
 Laptop panel support and brightness sync fixes.

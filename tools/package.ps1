@@ -32,17 +32,26 @@ if (Test-LocalPathLeak $bytes @($env:USERPROFILE, $root, $cargoHome, "\$env:USER
 
 $packages = @{}
 foreach ($p in $metadata.packages) { $packages[$p.id] = $p }
-$nodes = @{}
-foreach ($n in $metadata.resolve.nodes) { $nodes[$n.id] = $n }
 
-# Only what ends up in the exe: normal dependencies, not dev or build ones.
+# Metadata unifies features from dev targets into its resolve graph. Cargo tree's normal graph
+# is closer to the release build, and no-proc-macro leaves out compiler-only crates.
 $seen = [Collections.Generic.HashSet[string]]::new()
-$queue = [Collections.Generic.Queue[string]]::new()
-$queue.Enqueue($metadata.resolve.root)
-while ($queue.Count) {
-    foreach ($dep in $nodes[$queue.Dequeue()].deps) {
-        $normal = $dep.dep_kinds | Where-Object { -not $_.kind }
-        if ($normal -and $seen.Add($dep.pkg)) { $queue.Enqueue($dep.pkg) }
+$resolved = [Collections.Generic.HashSet[string]]::new()
+$tree = cargo tree --locked --target $target -e 'normal,no-proc-macro' --prefix none --format '{p}'
+foreach ($line in $tree) {
+    if ($line -notmatch '^(?<name>\S+) v(?<version>\S+)') { continue }
+    $name = $Matches.name
+    $version = $Matches.version
+    $key = "$name@$version"
+    if (-not $resolved.Add($key)) { continue }
+    $candidates = @($metadata.packages | Where-Object {
+        $_.name -eq $name -and $_.version -eq $version
+    })
+    if ($candidates.Count -ne 1) {
+        throw "Expected one metadata package for $key, found $($candidates.Count)."
+    }
+    if ($candidates[0].id -ne $metadata.resolve.root) {
+        [void]$seen.Add($candidates[0].id)
     }
 }
 
