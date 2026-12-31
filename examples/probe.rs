@@ -3,6 +3,17 @@
 #[allow(dead_code)]
 mod display;
 
+fn bounded<T: Send + 'static>(
+    wait: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.recv_timeout(wait)
+}
+
 fn main() {
     let started = std::time::Instant::now();
     let monitors = display::enumerate(std::time::Duration::from_secs(60), || {});
@@ -25,8 +36,8 @@ fn main() {
     for path in display::active_paths() {
         println!("active display: {}", path.instance);
     }
-    match display::backlight::scan() {
-        Ok(found) => {
+    match bounded(std::time::Duration::from_secs(60), display::backlight::scan) {
+        Ok(Ok(found)) => {
             for panel in &found.panels {
                 println!("WMI panel: {}, level {}", panel.instance, panel.level);
             }
@@ -35,6 +46,23 @@ fn main() {
             }
             println!("{} WMI panel(s)", found.panels.len());
         }
-        Err(e) => println!("WMI error: {e}"),
+        Ok(Err(e)) => println!("WMI error: {e}"),
+        Err(e) => println!("WMI scan did not finish: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_timeout_does_not_wait_for_a_stuck_provider() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let result = bounded(std::time::Duration::ZERO, move || gate.recv());
+        assert!(matches!(
+            result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        release.send(()).unwrap();
     }
 }

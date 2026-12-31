@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- **Monitor probe:** bound the diagnostic WMI scan so a stuck provider cannot hang the probe indefinitely.
 - **Release packaging:** use Cargo's configured output directory and detect UTF-8 encoded local paths in the executable.
 - **Slider and display sync:** fixed cases where moving the slider before a pending monitor refresh
   finished—or reopening the popup while a write was still queued—left the slider and monitors out of
