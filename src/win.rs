@@ -24,15 +24,39 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
     GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetCursorPos, GetWindowLongW, PostMessageW, SC_MONITORPOWER, SM_CXSMICON,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
-    SetWindowPos, WM_SYSCOMMAND, WS_SYSMENU,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowLongW, SetWindowPos, WM_SYSCOMMAND, WS_SYSMENU,
 };
 use windows_sys::w;
 
 /// The popup's window handle, 0 until it has been created.
 static POPUP: AtomicIsize = AtomicIsize::new(0);
+
+/// A concise debugger-visible diagnostic; callers must not include device identifiers.
+pub fn diagnostic(message: &str) {
+    use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+    let text: Vec<u16> = format!("rustyslide: {message}\0").encode_utf16().collect();
+    // SAFETY: the string is NUL-terminated and lives through the call.
+    unsafe { OutputDebugStringW(text.as_ptr()) };
+}
+
+pub fn open_startup_settings() -> bool {
+    // SAFETY: all string arguments are static NUL-terminated strings; no pointers are retained.
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            w!("ms-settings:startupapps"),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+            > 32
+    }
+}
 
 pub fn set_dpi_aware() {
     // SAFETY: a documented constant; failing (already set) is harmless.

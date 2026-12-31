@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- **Start with Windows:** direct users to Startup apps when Windows requires approval, and report
+  errors changing the setting.
+- **Shutdown:** release the tray lock before waiting for its thread to exit.
 - **Monitor probe:** bound the diagnostic WMI scan so a stuck provider cannot hang the probe indefinitely.
 - **Release packaging:** use Cargo's configured output directory and detect UTF-8 encoded local paths in the executable.
 - **Slider and display sync:** fixed cases where moving the slider before a pending monitor refresh

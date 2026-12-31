@@ -5,11 +5,12 @@ mod icon;
 mod ui;
 mod win;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rune::login_item::{self, LoginItemOptions};
+use rune::login_item::{self, LoginItemOptions, LoginItemStatus};
 use rune::{App, AppHandle, CpuFirst, Tray, TrayEvent, TrayItem, TraySpec, WindowOptions};
 
 pub enum Command {
@@ -23,6 +24,7 @@ pub enum Command {
 static WORKER: OnceLock<Sender<Command>> = OnceLock::new();
 static APP: OnceLock<AppHandle<ui::State>> = OnceLock::new();
 static TRAY: Mutex<Option<Tray>> = Mutex::new(None);
+static STARTUP_ERROR: AtomicBool = AtomicBool::new(false);
 /// When the popup last closed itself because it lost focus.
 static DISMISSED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -95,7 +97,12 @@ fn main() {
     }
 
     app.run();
-    drop(TRAY.lock().unwrap_or_else(|e| e.into_inner()).take());
+    drop_outside_lock(&TRAY);
+}
+
+fn drop_outside_lock<T>(slot: &Mutex<Option<T>>) {
+    let value = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(value);
 }
 
 fn tray_icon(taskbar_dark: bool) -> rune::TrayIcon {
@@ -109,12 +116,32 @@ fn autostart() -> LoginItemOptions {
 }
 
 fn tray_menu() -> Vec<TrayItem> {
-    let enabled = login_item::status_with(&autostart()).is_enabled();
-    vec![
-        TrayItem::check("autostart", "Start with Windows", enabled),
-        TrayItem::Separator,
-        TrayItem::action("quit", "Exit"),
-    ]
+    let status = login_item::status_with(&autostart());
+    tray_menu_for(status, STARTUP_ERROR.load(Ordering::Relaxed))
+}
+
+fn tray_menu_for(status: LoginItemStatus, failed: bool) -> Vec<TrayItem> {
+    let mut items = vec![autostart_item(status)];
+    if failed {
+        items.push(
+            TrayItem::action("startup_error", "Could not change startup setting").enabled(false),
+        );
+    }
+    items.extend([TrayItem::Separator, TrayItem::action("quit", "Exit")]);
+    items
+}
+
+fn autostart_item(status: LoginItemStatus) -> TrayItem {
+    match status {
+        LoginItemStatus::RequiresApproval => TrayItem::action(
+            "autostart_settings",
+            "Start with Windows: enable in Startup apps…",
+        ),
+        LoginItemStatus::Unsupported | LoginItemStatus::NotFound => {
+            TrayItem::check("autostart", "Start with Windows (unavailable)", false).enabled(false)
+        }
+        _ => TrayItem::check("autostart", "Start with Windows", status.is_enabled()),
+    }
 }
 
 fn with_tray(f: impl FnOnce(&Tray)) {
@@ -149,8 +176,24 @@ fn on_tray(event: TrayEvent) {
         }
         TrayEvent::Menu(id) => match id.as_str() {
             "autostart" => {
-                let enabled = login_item::status_with(&autostart()).is_enabled();
-                let _ = login_item::set_enabled_with(!enabled, &autostart());
+                let status = login_item::status_with(&autostart());
+                let failed = if status == LoginItemStatus::RequiresApproval {
+                    !win::open_startup_settings()
+                } else {
+                    login_item::set_enabled_with(!status.is_enabled(), &autostart()).is_err()
+                };
+                STARTUP_ERROR.store(failed, Ordering::Relaxed);
+                if failed {
+                    win::diagnostic("could not change startup setting");
+                }
+                with_tray(|tray| tray.set_menu(tray_menu()));
+            }
+            "autostart_settings" => {
+                let failed = !win::open_startup_settings();
+                STARTUP_ERROR.store(failed, Ordering::Relaxed);
+                if failed {
+                    win::diagnostic("could not open Startup apps settings");
+                }
                 with_tray(|tray| tray.set_menu(tray_menu()));
             }
             "quit" => app.quit(),
@@ -234,6 +277,50 @@ fn report(monitors: &[display::Monitor]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_approval_is_explained_and_opens_settings() {
+        assert!(
+            matches!(autostart_item(LoginItemStatus::RequiresApproval), TrayItem::Action { id, label, enabled: true } if id == "autostart_settings" && label.contains("Startup apps"))
+        );
+        assert!(matches!(
+            autostart_item(LoginItemStatus::Enabled),
+            TrayItem::Check { checked: true, .. }
+        ));
+        assert!(matches!(
+            autostart_item(LoginItemStatus::Disabled),
+            TrayItem::Check { checked: false, .. }
+        ));
+        assert!(tray_menu_for(LoginItemStatus::Disabled, true).iter().any(|item| matches!(item, TrayItem::Action { id, enabled: false, .. } if id == "startup_error")));
+    }
+
+    #[test]
+    fn shutdown_drops_the_tray_after_unlocking() {
+        use std::sync::{
+            Arc, Weak,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Probe {
+            slot: Weak<Mutex<Option<Probe>>>,
+            unlocked: Arc<AtomicBool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.unlocked.store(
+                    self.slot.upgrade().unwrap().try_lock().is_ok(),
+                    Ordering::SeqCst,
+                );
+            }
+        }
+        let slot = Arc::new(Mutex::new(None));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        *slot.lock().unwrap() = Some(Probe {
+            slot: Arc::downgrade(&slot),
+            unlocked: unlocked.clone(),
+        });
+        drop_outside_lock(&slot);
+        assert!(unlocked.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn set_followed_by_refresh_keeps_level_and_clears_chosen() {
