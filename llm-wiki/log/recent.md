@@ -1,5 +1,9 @@
 # Recent work
 
+- 2026-12-31: Fourth PR #1 review round: a deferred request whose panel leaves the display
+  topology while its WMI scan stays blocked is now pruned and reported as unanswered (the scan
+  never finishing previously retained the entry forever). DeferredPanels gained a prune pass over
+  the live topology alongside the finish pass.
 - 2026-12-31: Third PR #1 review round: deferred requests whose panel never materializes are now
   reported as unanswered (unless another display or deferred write answered that revision), so
   the popup stops ignoring readings after a disconnect during a delayed WMI scan.
