@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- **Requests without a display:** a brightness request that reaches no available display is
+  reported as unanswered instead of leaving the popup waiting, so later readings are no longer
+  ignored.
 - **Popup reopen:** a write that completes after the popup was reopened still updates the
   slider, and a monitor read taken before the write took effect cannot pull the level back.
 - **Coarse brightness steps:** keyboard, wheel, and accessibility adjustments move between a

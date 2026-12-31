@@ -108,6 +108,16 @@ impl State {
         }
     }
 
+    /// The newest request reached no display: nothing is in flight for it, so reads win again
+    /// immediately instead of waiting for a completion that never comes.
+    pub fn request_unanswered(&mut self, revision: u64) {
+        if self.revision == revision {
+            self.awaiting = false;
+            self.touched = false;
+            self.write_failed = true;
+        }
+    }
+
     /// True on the confirming click; the first one only arms the button.
     fn press_power(&mut self) -> bool {
         self.armed = !self.armed;
@@ -646,6 +656,22 @@ mod tests {
         // Changed elsewhere while the popup was closed: the fresh read must show it.
         s.report(Some(30), Mode::Sdr, vec![]);
         assert_eq!(s.level, 30);
+    }
+
+    #[test]
+    fn a_request_no_display_could_take_does_not_block_later_reads() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr, vec![]);
+        s.set(100);
+        let revision = s.revision;
+        // The worker found no display to take the request and reports it as unanswered.
+        s.request_unanswered(revision);
+        assert!(s.write_failed);
+        // Reads win again immediately, without waiting for a reopen or a completion.
+        s.report(Some(30), Mode::Sdr, vec![]);
+        assert_eq!(s.level, 30);
+        s.step(-1);
+        assert_eq!(s.level, 29);
     }
 
     #[test]

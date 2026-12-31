@@ -431,16 +431,18 @@ fn brightness_worker(commands: Receiver<Command>) {
             }
             if let Some((level, revision)) = batch.level {
                 last_revision = revision;
-                deferred.remember(&pending_panels, level, revision);
-                for (index, monitor) in monitors.iter_mut().enumerate() {
-                    apply_write(
-                        monitor,
-                        level,
-                        revision,
-                        index == 0,
-                        &mut panel_writes,
-                        &mut failures,
-                    );
+                if let Some(revision) = apply_request(
+                    &mut monitors,
+                    &pending_panels,
+                    &mut deferred,
+                    level,
+                    revision,
+                    &mut panel_writes,
+                    &mut failures,
+                ) {
+                    // No display can take the request; report it or the popup waits for a
+                    // completion that never comes.
+                    notify_unanswered(revision);
                 }
             }
             if enumerated {
@@ -448,6 +450,25 @@ fn brightness_worker(commands: Receiver<Command>) {
             }
         }
     }
+}
+
+/// Applies a request to every present monitor and remembers it for pending panels. Returns the
+/// revision to report as unanswered when no display can take it, so the popup does not wait for
+/// a completion that never comes.
+fn apply_request(
+    monitors: &mut [display::Monitor],
+    pending: &[String],
+    deferred: &mut DeferredPanels,
+    level: u8,
+    revision: u64,
+    panel_writes: &mut PanelWrites,
+    failures: &mut FailureLog,
+) -> Option<u64> {
+    deferred.remember(pending, level, revision);
+    for (index, monitor) in monitors.iter_mut().enumerate() {
+        apply_write(monitor, level, revision, index == 0, panel_writes, failures);
+    }
+    (monitors.is_empty() && pending.is_empty()).then_some(revision)
 }
 
 fn apply_write(
@@ -488,6 +509,13 @@ fn apply_write(
 fn notify_write(revision: u64, level: Option<u8>, failed: bool) {
     if let Some(app) = APP.get() {
         app.update(move |state, _| state.write_result(revision, level, failed));
+    }
+}
+
+/// Tell the popup that its newest request reached no display at all.
+fn notify_unanswered(revision: u64) {
+    if let Some(app) = APP.get() {
+        app.update(move |state, _| state.request_unanswered(revision));
     }
 }
 
@@ -556,6 +584,44 @@ mod tests {
             vec![("laptop".into(), (65, 1))]
         );
         assert!(deferred.finish(["laptop".into()]).is_empty());
+    }
+
+    #[test]
+    fn a_request_no_display_can_take_is_reported_as_unanswered() {
+        let mut deferred = DeferredPanels::default();
+        let mut writes = PanelWrites::default();
+        let mut failures = FailureLog::default();
+        // No monitor and no pending panel: the request goes nowhere and must be reported.
+        assert_eq!(
+            apply_request(
+                &mut [],
+                &[],
+                &mut deferred,
+                100,
+                7,
+                &mut writes,
+                &mut failures
+            ),
+            Some(7)
+        );
+        // A pending panel can still take it later, so the popup keeps waiting for the
+        // completion and the request stays remembered for that panel only.
+        assert_eq!(
+            apply_request(
+                &mut [],
+                &["panel".into()],
+                &mut deferred,
+                100,
+                8,
+                &mut writes,
+                &mut failures
+            ),
+            None
+        );
+        assert_eq!(
+            deferred.finish(["panel".into()]),
+            vec![("panel".into(), (100, 8))]
+        );
     }
 
     #[test]
