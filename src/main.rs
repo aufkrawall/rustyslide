@@ -5,6 +5,7 @@ mod icon;
 mod ui;
 mod win;
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
@@ -18,7 +19,18 @@ pub enum Command {
     Refresh,
     /// A slow scan for built-in panels has finished.
     PanelsReady,
-    Set(u8),
+    DisplayChanged {
+        force: bool,
+    },
+    Set {
+        level: u8,
+        revision: u64,
+    },
+    PanelWrite {
+        instance: String,
+        revision: u64,
+        result: Result<u8, String>,
+    },
 }
 
 static WORKER: OnceLock<Sender<Command>> = OnceLock::new();
@@ -43,6 +55,12 @@ pub fn hide_popup() {
 pub fn turn_off_displays() {
     hide_popup();
     win::turn_off_displays();
+}
+
+pub fn display_changed(force: bool) {
+    if APP.get().is_some_and(|app| app.is_visible()) {
+        send(Command::DisplayChanged { force });
+    }
 }
 
 fn main() {
@@ -213,53 +231,265 @@ const PANEL_WAIT: Duration = Duration::from_millis(300);
 #[derive(Debug, PartialEq, Eq)]
 struct Batch {
     refresh: bool,
-    level: Option<u8>,
+    check_topology: bool,
+    level: Option<(u8, u64)>,
+    completed: Vec<(String, u64, Result<u8, String>)>,
 }
 
-/// Collapses a batch of queued worker commands into a single refresh/set step.
-fn collapse_batch(commands: impl IntoIterator<Item = Command>, chosen: &mut Option<u8>) -> Batch {
-    let (mut refresh, mut late, mut level) = (false, false, None);
-    for command in commands {
-        match command {
-            Command::Refresh => (refresh, *chosen) = (true, None),
-            Command::PanelsReady => (refresh, late) = (true, true),
-            Command::Set(value) => (level, *chosen) = (Some(value), Some(value)),
+/// Coalesce adjacent slider updates without moving a write across a topology refresh.
+fn next_batch(commands: &mut VecDeque<Command>) -> Option<Batch> {
+    let mut batch = Batch {
+        refresh: false,
+        check_topology: false,
+        level: None,
+        completed: Vec::new(),
+    };
+    match commands.pop_front()? {
+        Command::Refresh | Command::PanelsReady => batch.refresh = true,
+        Command::DisplayChanged { force } => {
+            batch.check_topology = true;
+            batch.refresh = force;
+        }
+        Command::Set { level, revision } => {
+            batch.level = Some((level, revision));
+            while matches!(commands.front(), Some(Command::Set { .. })) {
+                if let Some(Command::Set { level, revision }) = commands.pop_front() {
+                    batch.level = Some((level, revision));
+                }
+            }
+        }
+        Command::PanelWrite {
+            instance,
+            revision,
+            result,
+        } => {
+            batch.completed.push((instance, revision, result));
         }
     }
-    if late {
-        level = level.or(*chosen);
+    Some(batch)
+}
+
+/// A pending scan may only receive changes made while its own panel was present.
+#[derive(Default)]
+struct DeferredPanels(HashMap<String, (u8, u64)>);
+
+impl DeferredPanels {
+    fn remember(&mut self, pending: &[String], level: u8, revision: u64) {
+        for instance in pending {
+            self.0.insert(instance.clone(), (level, revision));
+        }
     }
-    Batch { refresh, level }
+
+    fn finish(&mut self, instances: impl IntoIterator<Item = String>) -> Vec<(String, (u8, u64))> {
+        let writes = instances
+            .into_iter()
+            .filter_map(|instance| self.0.remove(&instance).map(|level| (instance, level)))
+            .collect();
+        self.0.clear();
+        writes
+    }
+}
+
+/// Keep repeated driver failures useful without logging every slider movement.
+#[derive(Default)]
+struct FailureLog(HashMap<String, u32>);
+
+impl FailureLog {
+    fn record(&mut self, error: &str) {
+        if !self.0.contains_key(error) && self.0.len() >= 16 {
+            return;
+        }
+        let count = self.0.entry(error.to_owned()).or_default();
+        *count = count.saturating_add(1);
+        if count.is_power_of_two() {
+            win::diagnostic(&format!("{error} (occurrence {count})"));
+        }
+    }
+}
+
+/// A superseded WMI completion may still have changed the hardware. Keep that confirmed
+/// level for a later failure, while only reporting the newest request to the popup.
+#[derive(Default)]
+struct PanelWrites {
+    requested: HashMap<String, u64>,
+    confirmed: HashMap<String, u64>,
+}
+
+impl PanelWrites {
+    fn begin(&mut self, instance: &str, revision: u64) {
+        self.requested.insert(instance.to_owned(), revision);
+    }
+
+    fn complete(&mut self, instance: &str, revision: u64, succeeded: bool) -> (bool, bool) {
+        let latest = self.requested.get(instance) == Some(&revision);
+        if latest {
+            self.requested.remove(instance);
+        }
+        let update = succeeded
+            && self
+                .confirmed
+                .get(instance)
+                .is_none_or(|&known| revision >= known);
+        if update {
+            self.confirmed.insert(instance.to_owned(), revision);
+        }
+        (latest, update)
+    }
 }
 
 /// Owns the monitor handles. DDC/CI writes take tens of milliseconds, so everything queued while
 /// one is in flight collapses into the newest value and the UI never waits.
 fn brightness_worker(commands: Receiver<Command>) {
     let mut monitors = Vec::new();
-    // The level chosen since the popup opened, for panels that turn up after it was set.
-    let mut chosen = None;
+    let mut pending_panels = Vec::new();
+    let mut deferred = DeferredPanels::default();
+    let mut panel_writes = PanelWrites::default();
+    let mut topology = Vec::new();
+    let mut unavailable = false;
+    let mut last_revision = 0;
+    let mut failures = FailureLog::default();
     while let Ok(first) = commands.recv() {
-        let batch = collapse_batch(
-            std::iter::once(first).chain(commands.try_iter()),
-            &mut chosen,
-        );
-        let enumerated = batch.refresh || monitors.is_empty();
-        if enumerated {
-            monitors.clear();
-            monitors = display::enumerate(PANEL_WAIT, || send(Command::PanelsReady));
-        }
-        if let Some(level) = batch.level {
-            for monitor in &mut monitors {
-                monitor.set(level);
+        let mut queued: VecDeque<_> = std::iter::once(first).chain(commands.try_iter()).collect();
+        while let Some(batch) = next_batch(&mut queued) {
+            for (instance, revision, result) in batch.completed {
+                let (latest, update_cache) =
+                    panel_writes.complete(&instance, revision, result.is_ok());
+                if let Err(error) = &result {
+                    failures.record(error);
+                }
+                if let Some(index) = monitors
+                    .iter()
+                    .position(|m: &display::Monitor| m.panel_instance() == Some(&instance))
+                {
+                    let monitor = &mut monitors[index];
+                    match result {
+                        Ok(level) => {
+                            if update_cache {
+                                monitor.level = level;
+                            }
+                            if latest {
+                                notify_write(
+                                    revision,
+                                    (index == 0).then_some(monitor.level),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            if latest {
+                                notify_write(revision, (index == 0).then_some(monitor.level), true);
+                            }
+                        }
+                    }
+                } else if latest && result.is_err() {
+                    notify_write(revision, None, true);
+                }
             }
-        }
-        if enumerated {
-            report(&monitors);
+            // A display can change before its window notification reaches us. Never write using
+            // handles from a different topology or HDR mode.
+            let changed =
+                (batch.level.is_some() || batch.check_topology) && display::topology() != topology;
+            if batch.check_topology
+                && (changed || batch.refresh)
+                && let Some(app) = APP.get()
+            {
+                app.update(move |state, _| state.topology_changed(last_revision));
+            }
+            let enumerated = batch.refresh || monitors.is_empty() || changed;
+            if enumerated {
+                monitors.clear();
+                let found = display::enumerate(PANEL_WAIT, || send(Command::PanelsReady));
+                monitors = found.monitors;
+                pending_panels = found.pending_panels;
+                topology = found.topology;
+                unavailable = found.unavailable;
+                if !found.panels_pending {
+                    let ready = monitors
+                        .iter()
+                        .filter_map(|m| m.panel_instance().map(str::to_owned));
+                    let writes = deferred.finish(ready);
+                    if batch.level.is_none() {
+                        for (instance, (level, revision)) in writes {
+                            if let Some(index) = monitors
+                                .iter()
+                                .position(|m| m.panel_instance() == Some(&instance))
+                            {
+                                apply_write(
+                                    &mut monitors[index],
+                                    level,
+                                    revision,
+                                    index == 0,
+                                    &mut panel_writes,
+                                    &mut failures,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((level, revision)) = batch.level {
+                last_revision = revision;
+                deferred.remember(&pending_panels, level, revision);
+                for (index, monitor) in monitors.iter_mut().enumerate() {
+                    apply_write(
+                        monitor,
+                        level,
+                        revision,
+                        index == 0,
+                        &mut panel_writes,
+                        &mut failures,
+                    );
+                }
+            }
+            if enumerated {
+                report(&monitors, unavailable);
+            }
         }
     }
 }
 
-fn report(monitors: &[display::Monitor]) {
+fn apply_write(
+    monitor: &mut display::Monitor,
+    level: u8,
+    revision: u64,
+    first: bool,
+    panel_writes: &mut PanelWrites,
+    failures: &mut FailureLog,
+) {
+    let instance = monitor.panel_instance().map(str::to_owned);
+    if let Some(instance) = &instance {
+        panel_writes.begin(instance, revision);
+    }
+    let callback_instance = instance.clone();
+    let complete = Box::new(move |result| {
+        if let Some(instance) = callback_instance {
+            send(Command::PanelWrite {
+                instance,
+                revision,
+                result,
+            });
+        }
+    });
+    match monitor.set(level, complete) {
+        Ok(Some(applied)) => notify_write(revision, first.then_some(applied), false),
+        Ok(None) => {}
+        Err(error) => {
+            if let Some(instance) = instance {
+                panel_writes.complete(&instance, revision, false);
+            }
+            failures.record(&error);
+            notify_write(revision, first.then_some(monitor.level), true);
+        }
+    }
+}
+
+fn notify_write(revision: u64, level: Option<u8>, failed: bool) {
+    if let Some(app) = APP.get() {
+        app.update(move |state, _| state.write_result(revision, level, failed));
+    }
+}
+
+fn report(monitors: &[display::Monitor], unavailable: bool) {
     let Some(app) = APP.get() else { return };
     let current = monitors.first().map(|m| m.level);
     let mode = match (
@@ -271,12 +501,109 @@ fn report(monitors: &[display::Monitor]) {
         (false, true) => ui::Mode::Sdr,
         (false, false) => ui::Mode::None,
     };
-    app.update(move |state, _| state.report(current, mode));
+    app.update(move |state, _| {
+        state.report(current, mode);
+        state.report_unavailable(unavailable);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_followed_by_refresh_keeps_order() {
+        let mut queued = VecDeque::from([
+            Command::Set {
+                level: 40,
+                revision: 1,
+            },
+            Command::Refresh,
+        ]);
+        let batch = next_batch(&mut queued).unwrap();
+        assert_eq!(
+            batch,
+            Batch {
+                refresh: false,
+                check_topology: false,
+                level: Some((40, 1)),
+                completed: vec![],
+            }
+        );
+        assert!(next_batch(&mut queued).unwrap().refresh);
+    }
+
+    #[test]
+    fn delayed_panel_only_receives_its_own_pending_change() {
+        let mut deferred = DeferredPanels::default();
+        deferred.remember(&["laptop".into()], 65, 1);
+        // A popup refresh must not discard the pending change, and an unrelated
+        // newly connected monitor must not receive it.
+        assert_eq!(
+            next_batch(&mut VecDeque::from([Command::Refresh]))
+                .unwrap()
+                .level,
+            None
+        );
+        assert_eq!(
+            deferred.finish(["external".into(), "laptop".into()]),
+            vec![("laptop".into(), (65, 1))]
+        );
+        assert!(deferred.finish(["laptop".into()]).is_empty());
+    }
+
+    #[test]
+    fn consecutive_sets_collapse_without_crossing_refresh() {
+        let mut commands = VecDeque::from([
+            Command::Set {
+                level: 20,
+                revision: 1,
+            },
+            Command::Set {
+                level: 30,
+                revision: 2,
+            },
+            Command::PanelsReady,
+            Command::Set {
+                level: 40,
+                revision: 3,
+            },
+        ]);
+        assert_eq!(next_batch(&mut commands).unwrap().level, Some((30, 2)));
+        assert!(next_batch(&mut commands).unwrap().refresh);
+        assert_eq!(next_batch(&mut commands).unwrap().level, Some((40, 3)));
+        assert!(next_batch(&mut commands).is_none());
+    }
+
+    #[test]
+    fn newest_pending_level_wins_and_missing_panels_are_discarded() {
+        let mut deferred = DeferredPanels::default();
+        deferred.remember(&["a".into(), "b".into()], 25, 1);
+        deferred.remember(&["a".into()], 80, 2);
+        assert_eq!(deferred.finish(["a".into()]), vec![("a".into(), (80, 2))]);
+        assert!(deferred.finish(["b".into()]).is_empty());
+    }
+
+    #[test]
+    fn superseded_success_is_retained_if_the_newer_write_fails() {
+        let mut writes = PanelWrites::default();
+        let mut cached = 50;
+        writes.begin("panel", 1);
+        writes.begin("panel", 2);
+        let (latest, update) = writes.complete("panel", 1, true);
+        assert!(!latest);
+        if update {
+            cached = 60;
+        }
+        let (latest, update) = writes.complete("panel", 2, false);
+        assert!(latest);
+        assert!(!update);
+        assert_eq!(cached, 60);
+        // An older late completion cannot replace a newer confirmed level.
+        writes.begin("panel", 3);
+        assert_eq!(writes.complete("panel", 3, true), (true, true));
+        assert_eq!(writes.complete("panel", 1, true), (false, false));
+    }
 
     #[test]
     fn startup_approval_is_explained_and_opens_settings() {
@@ -320,33 +647,5 @@ mod tests {
         });
         drop_outside_lock(&slot);
         assert!(unlocked.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn set_followed_by_refresh_keeps_level_and_clears_chosen() {
-        let mut chosen = None;
-        let batch = collapse_batch([Command::Set(40), Command::Refresh], &mut chosen);
-        assert_eq!(
-            batch,
-            Batch {
-                refresh: true,
-                level: Some(40),
-            }
-        );
-        assert_eq!(chosen, None);
-    }
-
-    #[test]
-    fn panels_ready_reapplies_chosen_level() {
-        let mut chosen = Some(65);
-        let batch = collapse_batch([Command::PanelsReady], &mut chosen);
-        assert_eq!(
-            batch,
-            Batch {
-                refresh: true,
-                level: Some(65),
-            }
-        );
-        assert_eq!(chosen, Some(65));
     }
 }

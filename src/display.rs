@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Devices::Display::*;
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, LUID, RECT,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, LPARAM, LUID, RECT,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::core::BOOL;
@@ -24,6 +24,7 @@ const SET_SDR_WHITE_LEVEL: i32 = -18;
 /// `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` (Windows 11 24H2).
 const GET_ADVANCED_COLOR_INFO_2: i32 = 15;
 const COLOR_MODE_HDR: u32 = 2;
+static SCAN_FAILURES: AtomicUsize = AtomicUsize::new(0);
 static AMBIGUOUS_GROUPS: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
@@ -75,9 +76,21 @@ impl Monitor {
         matches!(self.target, Target::Backlight(_))
     }
 
-    pub fn set(&mut self, percent: u8) {
-        let percent = percent.min(100);
+    pub fn panel_instance(&self) -> Option<&str> {
         match &self.target {
+            Target::Backlight(panel) => Some(&panel.instance),
+            _ => None,
+        }
+    }
+
+    /// Returns the applied level, or `None` when a WMI write is still in flight.
+    pub fn set(
+        &mut self,
+        percent: u8,
+        complete: backlight::WriteCallback,
+    ) -> Result<Option<u8>, String> {
+        let percent = percent.min(100);
+        let result = match &self.target {
             Target::Hdr { adapter, id } => {
                 let request = SetSdrWhiteLevel {
                     header: header(
@@ -91,16 +104,43 @@ impl Monitor {
                     _pad: [0; 3],
                 };
                 // SAFETY: the header's size matches the struct it starts.
-                unsafe { DisplayConfigSetDeviceInfo(&request.header) };
+                let status = unsafe { DisplayConfigSetDeviceInfo(&request.header) };
+                hdr_write_result(status, percent)
             }
             Target::Ddc { handle, max } => {
                 let value = percent_to_ddc(percent, *max);
                 // SAFETY: the handle stays open until `Drop`.
-                unsafe { SetVCPFeature(handle.hPhysicalMonitor, VCP_BRIGHTNESS, value) };
+                let ok =
+                    unsafe { SetVCPFeature(handle.hPhysicalMonitor, VCP_BRIGHTNESS, value) } != 0;
+                let error = if ok { 0 } else { unsafe { GetLastError() } };
+                ddc_write_result(ok, error, value, *max)
             }
-            Target::Backlight(panel) => panel.set(percent),
-        }
-        self.level = percent;
+            Target::Backlight(panel) => panel.set(percent, complete).map(|()| None),
+        };
+        update_level(&mut self.level, &result);
+        result
+    }
+}
+
+fn hdr_write_result(status: i32, percent: u8) -> Result<Option<u8>, String> {
+    if status == 0 {
+        Ok(Some(percent))
+    } else {
+        Err(format!("HDR write failed ({status})"))
+    }
+}
+
+fn ddc_write_result(ok: bool, error: u32, value: u32, max: u32) -> Result<Option<u8>, String> {
+    if ok {
+        Ok(Some(ddc_to_percent(value, max)))
+    } else {
+        Err(format!("DDC write failed ({error})"))
+    }
+}
+
+fn update_level(level: &mut u8, result: &Result<Option<u8>, String>) {
+    if let Ok(Some(applied)) = result {
+        *level = *applied;
     }
 }
 
@@ -134,6 +174,7 @@ pub struct ActivePath {
     internal: bool,
     /// SDR content brightness, if the display is in HDR mode.
     hdr_level: Option<u8>,
+    /// HDR remains distinct from SDR even when reading the white level fails.
     hdr: bool,
 }
 
@@ -300,6 +341,20 @@ unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data:
     1
 }
 
+/// Every monitor whose brightness can be driven, with its current level. Slow (DDC/CI reads take
+/// tens of milliseconds), so call off the UI thread.
+///
+/// Built-in panels are left out if WMI takes longer than `panel_wait`; `on_late` is then called
+/// once another `enumerate` would include them.
+pub struct Enumeration {
+    pub monitors: Vec<Monitor>,
+    /// Internal display instances whose WMI scan has not completed yet.
+    pub pending_panels: Vec<String>,
+    pub panels_pending: bool,
+    pub topology: Topology,
+    pub unavailable: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Panel(usize),
@@ -321,12 +376,33 @@ fn route(panel: Option<usize>, pending_internal: bool, hdr: bool, hdr_level: Opt
     }
 }
 
-/// Every monitor whose brightness can be driven, with its current level. Slow (DDC/CI reads take
-/// tens of milliseconds), so call off the UI thread.
-///
-/// Built-in panels are left out if WMI takes longer than `panel_wait`; `on_late` is then called
-/// once another `enumerate` would include them.
-pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
+type TopologyEntry = ([u16; 32], String, u32, i32, u32, bool, bool);
+pub type Topology = Vec<TopologyEntry>;
+
+fn signature(paths: &[ActivePath]) -> Topology {
+    let mut entries: Topology = paths
+        .iter()
+        .map(|p| {
+            (
+                p.gdi_name,
+                p.instance.clone(),
+                p.adapter.LowPart,
+                p.adapter.HighPart,
+                p.id,
+                p.internal,
+                p.hdr,
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+pub fn topology() -> Topology {
+    signature(&active_paths())
+}
+
+pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Enumeration {
     let mut handles: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback only runs during this call.
     unsafe {
@@ -338,13 +414,23 @@ pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
         )
     };
     let paths = active_paths();
-    // An error leaves the external monitors usable; the probe example prints it.
-    let scan = backlight::panels(panel_wait, on_late);
-    let panels_pending = scan.is_none();
-    let mut panels = scan
-        .and_then(Result::ok)
-        .map_or_else(Vec::new, |found| found.panels);
+    let topology = signature(&paths);
+    // Keep internal-panel writes pending after a failed scan as well as a slow one. A later
+    // refresh can retry the failed scan without losing the requested level.
+    let (panels_pending, mut panels, scan_failed) = match backlight::panels(panel_wait, on_late) {
+        None => (true, Vec::new(), false),
+        Some(Ok(found)) => (false, found.panels, false),
+        Some(Err(error)) => {
+            diagnostic(
+                &SCAN_FAILURES,
+                &format!("WMI panel scan failed ({:?})", error.code()),
+            );
+            (true, Vec::new(), true)
+        }
+    };
     let mut out = Vec::new();
+    let mut pending_panels = Vec::new();
+    let mut unavailable = scan_failed && paths.iter().any(|p| p.internal);
     for monitor in handles {
         // SAFETY: POD, sized below.
         let mut info: MONITORINFOEXW = unsafe { zeroed() };
@@ -376,7 +462,13 @@ pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
                     });
                     handled.push(true);
                 }
-                Route::PendingPanel => handled.push(true),
+                Route::PendingPanel => {
+                    // Its backlight may still turn up; do not move the SDR content brightness instead.
+                    if !path.instance.is_empty() {
+                        pending_panels.push(path.instance.clone());
+                    }
+                    handled.push(true);
+                }
                 Route::Hdr(level) => {
                     out.push(Monitor {
                         target: Target::Hdr {
@@ -387,7 +479,10 @@ pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
                     });
                     handled.push(true);
                 }
-                Route::UnreadableHdr => handled.push(true),
+                Route::UnreadableHdr => {
+                    unavailable = true;
+                    handled.push(true);
+                }
                 Route::Ddc => handled.push(false),
             }
         }
@@ -405,23 +500,31 @@ pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
             } else {
                 None
             };
-            out.extend(ddc_monitors(monitor, mapping.as_deref()));
+            let (ddc, skipped) = ddc_monitors(monitor, mapping.as_deref());
+            out.extend(ddc);
+            unavailable |= skipped;
         }
     }
-    out
+    Enumeration {
+        monitors: out,
+        pending_panels,
+        panels_pending,
+        topology,
+        unavailable,
+    }
 }
 
-fn ddc_monitors(monitor: HMONITOR, mapping: Option<&[(&str, bool)]>) -> Vec<Monitor> {
+fn ddc_monitors(monitor: HMONITOR, mapping: Option<&[(&str, bool)]>) -> (Vec<Monitor>, bool) {
     let mut count = 0;
     // SAFETY: plain out-parameter.
     if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) } == 0 || count == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     // SAFETY: POD.
     let mut physical: Vec<PHYSICAL_MONITOR> = vec![unsafe { zeroed() }; count as usize];
     // SAFETY: `count` is the buffer's length.
     if unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, count, physical.as_mut_ptr()) } == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let descriptions: Vec<_> = physical
         .iter()
@@ -431,16 +534,16 @@ fn ddc_monitors(monitor: HMONITOR, mapping: Option<&[(&str, bool)]>) -> Vec<Moni
         })
         .collect();
     let allowed = mapping.map(|paths| match_physical_targets(paths, &descriptions));
-    if allowed
+    let ambiguous = allowed
         .as_ref()
-        .is_some_and(|v| v.iter().any(|x| x.is_none()))
-    {
+        .is_some_and(|v| v.iter().any(|x| x.is_none()));
+    if ambiguous {
         diagnostic(
             &AMBIGUOUS_GROUPS,
             "ambiguous mirrored monitors; skipping unmatched DDC targets",
         );
     }
-    physical
+    let monitors = physical
         .into_iter()
         .enumerate()
         .filter_map(|(index, handle)| {
@@ -473,7 +576,8 @@ fn ddc_monitors(monitor: HMONITOR, mapping: Option<&[(&str, bool)]>) -> Vec<Moni
                 target: Target::Ddc { handle, max },
             })
         })
-        .collect()
+        .collect();
+    (monitors, ambiguous)
 }
 
 /// A mixed clone group must be identified unambiguously before DDC can be used.
@@ -543,12 +647,16 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_hdr_never_falls_through_to_ddc() {
-        assert_eq!(route(None, false, true, None), Route::UnreadableHdr);
-        assert_eq!(route(None, false, true, Some(40)), Route::Hdr(40));
-        assert_eq!(route(None, false, false, None), Route::Ddc);
-        assert_eq!(route(Some(2), false, true, None), Route::Panel(2));
-        assert_eq!(route(None, true, true, None), Route::PendingPanel);
+    fn failed_and_pending_writes_do_not_change_cached_level() {
+        let mut level = 70;
+        update_level(&mut level, &hdr_write_result(5, 40));
+        update_level(&mut level, &ddc_write_result(false, 5, 4, 10));
+        update_level(&mut level, &Ok(None));
+        assert_eq!(level, 70);
+        update_level(&mut level, &ddc_write_result(true, 0, 4, 10));
+        assert_eq!(level, 40);
+        update_level(&mut level, &hdr_write_result(0, 60));
+        assert_eq!(level, 60);
     }
 
     #[test]
@@ -573,5 +681,35 @@ mod tests {
             match_physical_targets(&[("HDR", true), ("SDR", false)], &["Unknown".into()]),
             vec![None]
         );
+    }
+
+    #[test]
+    fn topology_detects_hdr_and_connection_changes() {
+        let mut path = ActivePath {
+            gdi_name: [0; 32],
+            adapter: LUID {
+                LowPart: 1,
+                HighPart: 2,
+            },
+            id: 3,
+            instance: "panel".into(),
+            friendly_name: String::new(),
+            internal: true,
+            hdr_level: None,
+            hdr: false,
+        };
+        let sdr = signature(std::slice::from_ref(&path));
+        path.hdr = true;
+        assert_ne!(sdr, signature(std::slice::from_ref(&path)));
+        assert_ne!(sdr, signature(&[]));
+    }
+
+    #[test]
+    fn unreadable_hdr_never_falls_through_to_ddc() {
+        assert_eq!(route(None, false, true, None), Route::UnreadableHdr);
+        assert_eq!(route(None, false, true, Some(40)), Route::Hdr(40));
+        assert_eq!(route(None, false, false, None), Route::Ddc);
+        assert_eq!(route(Some(2), false, true, None), Route::Panel(2));
+        assert_eq!(route(None, true, true, None), Route::PendingPanel);
     }
 }

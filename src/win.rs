@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rune::raw_window_handle::{RawWindowHandle, WindowHandle};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, FreeLibrary, GetLastError, HWND, POINT,
+    ERROR_ALREADY_EXISTS, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -24,16 +24,21 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
     GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetCursorPos, GetWindowLongW, PostMessageW, SC_MONITORPOWER, SM_CXSMICON,
     SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongW, SetWindowPos, WM_SYSCOMMAND, WS_SYSMENU,
+    SetWindowLongW, SetWindowPos, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_NCDESTROY,
+    WM_SETTINGCHANGE, WM_SYSCOMMAND, WS_SYSMENU,
 };
 use windows_sys::w;
 
 /// The popup's window handle, 0 until it has been created.
 static POPUP: AtomicIsize = AtomicIsize::new(0);
+#[cfg(test)]
+static DISPLAY_EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A concise debugger-visible diagnostic; callers must not include device identifiers.
 pub fn diagnostic(message: &str) {
@@ -56,6 +61,45 @@ pub fn open_startup_settings() -> bool {
         ) as isize
             > 32
     }
+}
+
+fn is_display_event(message: u32) -> bool {
+    matches!(
+        message,
+        WM_DISPLAYCHANGE | WM_DEVICECHANGE | WM_SETTINGCHANGE
+    )
+}
+
+fn dispatch_display_event(message: u32, on_change: impl FnOnce(bool)) {
+    if is_display_event(message) {
+        on_change(message != WM_SETTINGCHANGE);
+    }
+}
+
+unsafe extern "system" fn display_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    #[cfg(test)]
+    if is_display_event(message) {
+        DISPLAY_EVENTS.fetch_add(1, Ordering::SeqCst);
+    }
+    dispatch_display_event(message, crate::display_changed);
+    if message == WM_NCDESTROY {
+        // SAFETY: this callback is installed on this window on its owning thread.
+        unsafe { RemoveWindowSubclass(hwnd, Some(display_subclass), id) };
+    }
+    // SAFETY: forwarding the message to the next window procedure is required by the subclass API.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+fn install_display_notifications(hwnd: HWND) -> bool {
+    // SAFETY: the caller owns this live window on the current thread; no external data is held.
+    unsafe { SetWindowSubclass(hwnd, Some(display_subclass), 1, 0) != 0 }
 }
 
 pub fn set_dpi_aware() {
@@ -162,6 +206,9 @@ pub fn style_popup(window: WindowHandle<'_>) {
     let hwnd = handle.hwnd.get() as HWND;
     let preference = DWMWCP_ROUND;
     POPUP.store(hwnd as isize, Ordering::Relaxed);
+    if !install_display_notifications(hwnd) {
+        diagnostic("could not subscribe to display changes");
+    }
     // SAFETY: a live window handle and an attribute of the stated size.
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
@@ -189,4 +236,54 @@ pub fn turn_off_displays() {
         // SAFETY: posting to a handle is safe even if the window is gone. 2 means "off".
         unsafe { PostMessageW(popup as HWND, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2) };
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_notifications_request_a_refresh() {
+        for message in [WM_DISPLAYCHANGE, WM_DEVICECHANGE, WM_SETTINGCHANGE] {
+            let mut force = None;
+            dispatch_display_event(message, |value| force = Some(value));
+            assert_eq!(force, Some(message != WM_SETTINGCHANGE));
+        }
+        let mut called = false;
+        dispatch_display_event(WM_SYSCOMMAND, |_| called = true);
+        assert!(!called);
+    }
+
+    #[test]
+    fn hidden_window_receives_display_notifications() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WS_POPUP,
+        };
+        DISPLAY_EVENTS.store(0, Ordering::SeqCst);
+        // SAFETY: a hidden window using a built-in class, created and destroyed on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        assert!(install_display_notifications(hwnd));
+        let before = DISPLAY_EVENTS.load(Ordering::SeqCst);
+        // SAFETY: the window is live on this thread; this message has no pointer parameters.
+        unsafe { SendMessageW(hwnd, WM_DISPLAYCHANGE, 32, 0) };
+        assert!(DISPLAY_EVENTS.load(Ordering::SeqCst) > before);
+        // SAFETY: the test created this window and no longer uses it.
+        assert_ne!(unsafe { DestroyWindow(hwnd) }, 0);
+    }
 }

@@ -38,12 +38,16 @@ pub struct Panel {
 
 impl Panel {
     /// Queues the change for the WMI thread.
-    pub fn set(&self, percent: u8) {
-        if let Some(service) = SERVICE.get() {
-            service.set(&self.path, nearest(&self.steps, percent));
-        }
+    pub fn set(&self, percent: u8, complete: WriteCallback) -> std::result::Result<(), String> {
+        let level = nearest(&self.steps, percent);
+        SERVICE
+            .get()
+            .ok_or_else(|| "WMI service unavailable".to_owned())?
+            .set(&self.path, level, complete)
     }
 }
+
+pub type WriteCallback = Box<dyn FnOnce(std::result::Result<u8, String>) + Send>;
 
 /// The outcome of a scan.
 #[derive(Default)]
@@ -81,7 +85,7 @@ pub fn panels(wait: Duration, on_late: fn()) -> Option<Result<Found>> {
 /// What the WMI thread runs; tests replace it.
 trait Provider {
     fn scan(&mut self) -> Result<Found>;
-    fn set(&mut self, path: &str, level: u8);
+    fn set(&mut self, path: &str, level: u8) -> std::result::Result<(), String>;
 }
 
 #[derive(Default)]
@@ -98,16 +102,35 @@ impl Provider for WmiProvider {
         Ok(found)
     }
 
-    fn set(&mut self, path: &str, level: u8) {
-        if let Some(method) = &self.set_brightness {
-            let _ = method.call(&BSTR::from(path), &brightness_args(level));
+    fn set(&mut self, path: &str, level: u8) -> std::result::Result<(), String> {
+        let method = self
+            .set_brightness
+            .as_ref()
+            .ok_or("WMI brightness method unavailable")?;
+        let reply = method
+            .call(&BSTR::from(path), &brightness_args(level))
+            .map_err(|e| format!("WMI call failed ({:?})", e.code()))?
+            .ok_or("WMI brightness method returned no result")?;
+        let status = u32::try_from(
+            &get(&reply, "ReturnValue")
+                .map_err(|e| format!("WMI result unavailable ({:?})", e.code()))?,
+        )
+        .map_err(|e| format!("invalid WMI result ({:?})", e.code()))?;
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("WMI brightness status {status}"))
         }
     }
 }
 
 enum Job {
     Scan,
-    Set { path: String, level: u8 },
+    Set {
+        path: String,
+        level: u8,
+        complete: WriteCallback,
+    },
 }
 
 enum Scan {
@@ -167,29 +190,41 @@ impl Service {
         }
     }
 
-    fn set(&self, path: &str, level: u8) {
-        let _ = self.jobs.send(Job::Set {
-            path: path.to_owned(),
-            level,
-        });
+    fn set(
+        &self,
+        path: &str,
+        level: u8,
+        complete: WriteCallback,
+    ) -> std::result::Result<(), String> {
+        self.jobs
+            .send(Job::Set {
+                path: path.to_owned(),
+                level,
+                complete,
+            })
+            .map_err(|_| "WMI worker stopped".to_owned())
     }
 }
 
 /// Levels queued while a call is in flight collapse into the newest one per panel.
 fn serve(mut provider: impl Provider, queue: &Receiver<Job>, slot: &Slot, on_late: fn()) {
-    fn flush(provider: &mut impl Provider, levels: &mut Vec<(String, u8)>) {
-        for (path, level) in levels.drain(..) {
-            provider.set(&path, level);
+    fn flush(provider: &mut impl Provider, levels: &mut Vec<(String, u8, WriteCallback)>) {
+        for (path, level, complete) in levels.drain(..) {
+            complete(provider.set(&path, level).map(|()| level));
         }
     }
 
-    let mut levels: Vec<(String, u8)> = Vec::new();
+    let mut levels: Vec<(String, u8, WriteCallback)> = Vec::new();
     while let Ok(first) = queue.recv() {
         for job in std::iter::once(first).chain(queue.try_iter()) {
             match job {
-                Job::Set { path, level } => {
-                    levels.retain(|(p, _)| *p != path);
-                    levels.push((path, level));
+                Job::Set {
+                    path,
+                    level,
+                    complete,
+                } => {
+                    levels.retain(|(p, _, _)| *p != path);
+                    levels.push((path, level, complete));
                 }
                 Job::Scan => {
                     // The scan has to see the levels set before it.
@@ -493,9 +528,10 @@ mod tests {
             Ok(Found::collect([Ok(fake_panel("scanned"))]))
         }
 
-        fn set(&mut self, path: &str, level: u8) {
+        fn set(&mut self, path: &str, level: u8) -> std::result::Result<(), String> {
             let _ = self.log.send((path.to_owned(), level));
             let _ = self.gate.recv();
+            Ok(())
         }
     }
 
@@ -553,18 +589,61 @@ mod tests {
     #[test]
     fn a_stuck_set_does_not_block_and_later_levels_collapse() {
         let (service, open, calls) = gated(|| {});
-        service.set("a", 1);
+        service.set("a", 1, Box::new(|_| {})).unwrap();
         assert_eq!(calls.recv_timeout(LONG).unwrap(), ("a".to_owned(), 1));
         // The provider now hangs in that call.
         for level in 2..=9 {
-            service.set("a", level);
+            service.set("a", level, Box::new(|_| {})).unwrap();
         }
-        service.set("b", 5);
+        service.set("b", 5, Box::new(|_| {})).unwrap();
         for _ in 0..3 {
             open.send(()).unwrap();
         }
         assert_eq!(calls.recv_timeout(LONG).unwrap(), ("a".to_owned(), 9));
         assert_eq!(calls.recv_timeout(LONG).unwrap(), ("b".to_owned(), 5));
+    }
+
+    #[test]
+    fn write_completion_reports_failures_and_snapped_level() {
+        struct Fake;
+        impl Provider for Fake {
+            fn scan(&mut self) -> Result<Found> {
+                Ok(Found::default())
+            }
+            fn set(&mut self, path: &str, _: u8) -> std::result::Result<(), String> {
+                if path == "bad" {
+                    Err("write failed".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let service = Service::start(|| Fake, || {});
+        let (sender, receiver) = channel();
+        let first = sender.clone();
+        service
+            .set(
+                "good",
+                nearest(&[20, 40, 60], 37),
+                Box::new(move |r| {
+                    first.send(r).unwrap();
+                }),
+            )
+            .unwrap();
+        service
+            .set(
+                "bad",
+                40,
+                Box::new(move |r| {
+                    sender.send(r).unwrap();
+                }),
+            )
+            .unwrap();
+        assert_eq!(receiver.recv_timeout(LONG).unwrap(), Ok(40));
+        assert_eq!(
+            receiver.recv_timeout(LONG).unwrap(),
+            Err("write failed".into())
+        );
     }
 
     #[test]

@@ -9,9 +9,14 @@
 
 ### Fixed
 
+- **Brightness writes:** report failed DDC, HDR, and WMI writes and show supported laptop-panel
+  brightness steps instead of assuming every requested value was applied.
+- **Delayed laptop panels:** retain pending changes across popup refreshes and apply them only to the
+  panel for which they were chosen, without changing unrelated newly connected monitors.
 - **Mirrored displays:** avoid duplicate DDC writes to displays already controlled through HDR or WMI;
   skip ambiguous physical-monitor matches rather than guessing.
 - **HDR detection:** avoid falling back to DDC/CI for an HDR display when its white-level read fails.
+- **Display changes:** refresh monitor handles when displays or HDR modes change while the popup is open.
 - **Startup input:** wait for a monitor reading before applying relative brightness adjustments.
 - **Slider thumb:** prevent the slider from jumping when the thumb is grabbed off center.
 - **Mouse wheel:** account for fractional and multiple wheel notches when adjusting brightness.

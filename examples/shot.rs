@@ -8,7 +8,7 @@ mod ui;
 use rune::App;
 
 pub enum Command {
-    Set(u8),
+    Set { level: u8, revision: u64 },
 }
 
 fn send(_: Command) {}

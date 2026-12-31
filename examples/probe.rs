@@ -16,7 +16,7 @@ fn bounded<T: Send + 'static>(
 
 fn main() {
     let started = std::time::Instant::now();
-    let monitors = display::enumerate(std::time::Duration::from_secs(60), || {});
+    let monitors = display::enumerate(std::time::Duration::from_secs(60), || {}).monitors;
     println!(
         "{} controllable monitor(s) in {:?}",
         monitors.len(),

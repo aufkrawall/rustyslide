@@ -38,6 +38,9 @@ pub struct State {
     /// The power button was clicked once and waits for the confirming click.
     armed: bool,
     wheel_remainder: f32,
+    revision: u64,
+    write_failed: bool,
+    unavailable: bool,
 }
 
 impl State {
@@ -50,6 +53,9 @@ impl State {
             touched: false,
             armed,
             wheel_remainder: 0.0,
+            revision: 0,
+            write_failed: false,
+            unavailable: false,
         }
     }
 
@@ -60,12 +66,35 @@ impl State {
         }
     }
 
+    pub fn report_unavailable(&mut self, unavailable: bool) {
+        self.unavailable = unavailable;
+    }
+
     /// A new popup session: the next monitor read wins again.
     pub fn reopen(&mut self) {
         self.touched = false;
         self.armed = false;
         self.wheel_remainder = 0.0;
+        self.write_failed = false;
+        self.unavailable = false;
         self.mode = Mode::Loading;
+    }
+
+    pub fn topology_changed(&mut self, revision: u64) {
+        if self.revision == revision {
+            self.touched = false;
+            self.mode = Mode::Loading;
+            self.write_failed = false;
+        }
+    }
+
+    pub fn write_result(&mut self, revision: u64, level: Option<u8>, failed: bool) {
+        if self.touched && self.revision == revision {
+            if let Some(level) = level {
+                self.level = level;
+            }
+            self.write_failed |= failed;
+        }
     }
 
     /// True on the confirming click; the first one only arms the button.
@@ -97,7 +126,12 @@ impl State {
         }
         let (changed, send) = self.apply_set(level);
         if let Some(level) = send {
-            crate::send(crate::Command::Set(level));
+            self.revision = self.revision.wrapping_add(1);
+            self.write_failed = false;
+            crate::send(crate::Command::Set {
+                level,
+                revision: self.revision,
+            });
         }
         changed
     }
@@ -140,6 +174,9 @@ pub fn spec() -> AppSpec<State> {
                 touched: false,
                 armed: false,
                 wheel_remainder: 0.0,
+                revision: 0,
+                write_failed: false,
+                unavailable: false,
             },
             view,
         )
@@ -167,11 +204,17 @@ fn on_key(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
 
 fn view(state: &State, cx: &mut Cx<State>) -> El {
     let theme = tok::theme(cx.system_dark());
-    let caption = match state.mode {
-        Mode::Loading | Mode::Sdr => "Brightness",
-        Mode::Hdr => "Brightness · HDR",
-        Mode::Mixed => "Brightness · SDR + HDR",
-        Mode::None => "No display (enable DDC/CI)",
+    let caption = if state.write_failed {
+        "Brightness change failed"
+    } else if state.unavailable {
+        "Some displays unavailable"
+    } else {
+        match state.mode {
+            Mode::Loading | Mode::Sdr => "Brightness",
+            Mode::Hdr => "Brightness · HDR",
+            Mode::Mixed => "Brightness · SDR + HDR",
+            Mode::None => "No display (enable DDC/CI)",
+        }
     };
     col()
         .key("popup")
@@ -437,6 +480,58 @@ mod tests {
         s.press_power();
         s.wheel(0.1);
         assert!(!s.armed);
+
+        let mut initial = state();
+        initial.report(Some(50), Mode::Sdr);
+        let mut rt = rune::Runtime::new(initial, view, (WIDTH, HEIGHT), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let mut wheel = WheelEvent::default();
+        wheel.x = WIDTH / 2.0;
+        wheel.y = HEIGHT / 2.0;
+        wheel.dy = 1.0;
+        wheel.ticks = Some(0.25);
+        rt.wheel_event(wheel);
+        rt.frame(0.0);
+        rt.wheel_event(wheel);
+        rt.frame(0.0);
+        assert_eq!(rt.state.level, 51);
+        wheel.ticks = Some(3.0);
+        rt.wheel_event(wheel);
+        rt.frame(0.0);
+        assert_eq!(rt.state.level, 57);
+    }
+
+    #[test]
+    fn write_results_only_update_the_current_request() {
+        let mut s = state();
+        s.report(Some(60), Mode::Sdr);
+        s.set(37);
+        let first = s.revision;
+        s.set(80);
+        let second = s.revision;
+        s.write_result(first, Some(40), true);
+        assert_eq!(s.level, 80);
+        assert!(!s.write_failed);
+        s.write_result(second, Some(75), false);
+        assert_eq!(s.level, 75);
+        s.write_result(second, Some(60), true);
+        assert_eq!(s.level, 60);
+        assert!(s.write_failed);
+    }
+
+    #[test]
+    fn topology_refresh_does_not_discard_a_newer_input() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr);
+        s.set(60);
+        let old = s.revision;
+        s.set(70);
+        s.topology_changed(old);
+        s.report(Some(20), Mode::Sdr);
+        assert_eq!(s.level, 70);
+        s.topology_changed(s.revision);
+        s.report(Some(30), Mode::Sdr);
+        assert_eq!(s.level, 30);
     }
 
     #[test]
@@ -495,5 +590,27 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.level, 73);
         assert!(!rt.state.armed);
+    }
+
+    #[test]
+    fn warning_captions_do_not_overlap_power_confirmation() {
+        for failure in [true, false] {
+            let mut initial = State::demo(true);
+            initial.write_failed = failure;
+            initial.unavailable = !failure;
+            let mut rt =
+                rune::Runtime::new(initial, view, (WIDTH, HEIGHT), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let caption = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("caption"))
+                .unwrap();
+            let power = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("power"))
+                .unwrap();
+            assert!(caption.rect[0] + caption.rect[2] <= power.rect[0]);
+        }
     }
 }
