@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- **Abandoned panel requests:** a request deferred for a panel whose scan finishes without it is
+  reported as unanswered when no other display took it, so the popup stops ignoring readings.
 - **WMI output detection:** an unexpected failure inspecting a method's output signature is
   reported as an error instead of being read as a void method.
 - **Display disconnect mid-write:** when a written display disappears before its write

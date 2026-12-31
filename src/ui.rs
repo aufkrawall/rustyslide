@@ -675,6 +675,26 @@ mod tests {
     }
 
     #[test]
+    fn an_abandoned_deferred_request_releases_the_popup_end_to_end() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr, vec![]);
+        s.set(100);
+        let revision = s.revision;
+        // The request waits for a panel scan; a reopen before it finishes still ignores reads.
+        s.reopen();
+        s.report(Some(30), Mode::Sdr, vec![]);
+        assert_eq!(s.level, 100, "the pending write still blocks readings");
+        // The scan finishes without the panel; the worker reports the request as unanswered
+        // (the worker side is covered in main.rs).
+        s.request_unanswered(revision);
+        // The display that is present now is read normally.
+        s.report(Some(30), Mode::Sdr, vec![]);
+        assert_eq!(s.level, 30);
+        s.step(-1);
+        assert_eq!(s.level, 29);
+    }
+
+    #[test]
     fn a_gone_displays_completion_resyncs_to_a_present_display() {
         let mut s = state();
         s.report(Some(50), Mode::Sdr, vec![]);

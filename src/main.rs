@@ -271,22 +271,40 @@ fn next_batch(commands: &mut VecDeque<Command>) -> Option<Batch> {
 
 /// A pending scan may only receive changes made while its own panel was present.
 #[derive(Default)]
-struct DeferredPanels(HashMap<String, (u8, u64)>);
+struct DeferredPanels(HashMap<String, (u8, u64, bool)>);
+
+/// What a finished scan yields: the writes for materialized panels and the revisions abandoned
+/// without any display having taken them.
+type ScanFinish = (Vec<(String, (u8, u64))>, Vec<u64>);
 
 impl DeferredPanels {
-    fn remember(&mut self, pending: &[String], level: u8, revision: u64) {
+    /// `answered` means a present display took the same revision, so its completion already
+    /// reached the popup.
+    fn remember(&mut self, pending: &[String], level: u8, revision: u64, answered: bool) {
         for instance in pending {
-            self.0.insert(instance.clone(), (level, revision));
+            self.0.insert(instance.clone(), (level, revision, answered));
         }
     }
 
-    fn finish(&mut self, instances: impl IntoIterator<Item = String>) -> Vec<(String, (u8, u64))> {
-        let writes = instances
+    /// Returns the writes for panels that materialized and the revisions abandoned with no
+    /// display having taken them, which the popup must be told about.
+    fn finish(&mut self, instances: impl IntoIterator<Item = String>) -> ScanFinish {
+        let mut writes = Vec::new();
+        for instance in instances {
+            if let Some((level, revision, _)) = self.0.remove(&instance) {
+                writes.push((instance, (level, revision)));
+            }
+        }
+        let mut abandoned: Vec<u64> = std::mem::take(&mut self.0)
             .into_iter()
-            .filter_map(|instance| self.0.remove(&instance).map(|level| (instance, level)))
+            .filter(|(_, (_, revision, answered))| {
+                !answered && !writes.iter().any(|(_, (_, r))| *r == *revision)
+            })
+            .map(|(_, (_, revision, _))| revision)
             .collect();
-        self.0.clear();
-        writes
+        abandoned.sort_unstable();
+        abandoned.dedup();
+        (writes, abandoned)
     }
 }
 
@@ -411,7 +429,7 @@ fn brightness_worker(commands: Receiver<Command>) {
                     let ready = monitors
                         .iter()
                         .filter_map(|m| m.panel_instance().map(str::to_owned));
-                    let writes = deferred.finish(ready);
+                    let (writes, abandoned) = deferred.finish(ready);
                     if batch.level.is_none() {
                         for (instance, (level, revision)) in writes {
                             if let Some(index) = monitors
@@ -428,6 +446,10 @@ fn brightness_worker(commands: Receiver<Command>) {
                                 );
                             }
                         }
+                    }
+                    for revision in abandoned {
+                        // The panel never materialized and no other display took the request.
+                        notify_unanswered(revision);
                     }
                 }
             }
@@ -475,7 +497,7 @@ fn apply_request(
     panel_writes: &mut PanelWrites,
     failures: &mut FailureLog,
 ) -> Option<u64> {
-    deferred.remember(pending, level, revision);
+    deferred.remember(pending, level, revision, !monitors.is_empty());
     for (index, monitor) in monitors.iter_mut().enumerate() {
         apply_write(monitor, level, revision, index == 0, panel_writes, failures);
     }
@@ -581,7 +603,7 @@ mod tests {
     #[test]
     fn delayed_panel_only_receives_its_own_pending_change() {
         let mut deferred = DeferredPanels::default();
-        deferred.remember(&["laptop".into()], 65, 1);
+        deferred.remember(&["laptop".into()], 65, 1, false);
         // A popup refresh must not discard the pending change, and an unrelated
         // newly connected monitor must not receive it.
         assert_eq!(
@@ -590,11 +612,10 @@ mod tests {
                 .level,
             None
         );
-        assert_eq!(
-            deferred.finish(["external".into(), "laptop".into()]),
-            vec![("laptop".into(), (65, 1))]
-        );
-        assert!(deferred.finish(["laptop".into()]).is_empty());
+        let (writes, abandoned) = deferred.finish(["external".into(), "laptop".into()]);
+        assert_eq!(writes, vec![("laptop".into(), (65, 1))]);
+        assert!(abandoned.is_empty());
+        assert!(deferred.finish(["laptop".into()]).1.is_empty());
     }
 
     #[test]
@@ -629,10 +650,9 @@ mod tests {
             ),
             None
         );
-        assert_eq!(
-            deferred.finish(["panel".into()]),
-            vec![("panel".into(), (100, 8))]
-        );
+        let (writes, abandoned) = deferred.finish(["panel".into()]);
+        assert_eq!(writes, vec![("panel".into(), (100, 8))]);
+        assert!(abandoned.is_empty());
     }
 
     #[test]
@@ -672,12 +692,34 @@ mod tests {
     }
 
     #[test]
-    fn newest_pending_level_wins_and_missing_panels_are_discarded() {
+    fn newest_pending_level_wins_and_missing_panels_are_reported() {
         let mut deferred = DeferredPanels::default();
-        deferred.remember(&["a".into(), "b".into()], 25, 1);
-        deferred.remember(&["a".into()], 80, 2);
-        assert_eq!(deferred.finish(["a".into()]), vec![("a".into(), (80, 2))]);
-        assert!(deferred.finish(["b".into()]).is_empty());
+        deferred.remember(&["a".into(), "b".into()], 25, 1, false);
+        deferred.remember(&["a".into()], 80, 2, false);
+        let (writes, abandoned) = deferred.finish(["a".into()]);
+        assert_eq!(writes, vec![("a".into(), (80, 2))]);
+        // The panel that never materialized is reported, since no display took its revision.
+        assert_eq!(abandoned, vec![1]);
+        assert!(deferred.finish(["b".into()]).1.is_empty());
+    }
+
+    #[test]
+    fn an_abandoned_deferred_request_is_only_reported_when_unanswered() {
+        let mut deferred = DeferredPanels::default();
+        // The request reached no present display and waits for a panel that never comes.
+        deferred.remember(&["panel".into()], 100, 7, false);
+        let (writes, abandoned) = deferred.finish(Vec::new());
+        assert!(writes.is_empty());
+        assert_eq!(abandoned, vec![7]);
+        // A request another display already took is not reported again.
+        deferred.remember(&["panel".into()], 100, 8, true);
+        let (_, abandoned) = deferred.finish(Vec::new());
+        assert!(abandoned.is_empty());
+        // A revision another deferred panel materialized for is answered by that write.
+        deferred.remember(&["a".into(), "b".into()], 60, 9, false);
+        let (writes, abandoned) = deferred.finish(["a".into()]);
+        assert_eq!(writes, vec![("a".into(), (60, 9))]);
+        assert!(abandoned.is_empty());
     }
 
     #[test]
