@@ -6,11 +6,14 @@ update the cached level, and the UI ignores completions for superseded requests.
 the newest request still applies after a popup reopen, and while a write is in flight a reopen
 keeps the requested level against reads taken before the write took effect. Pending panel changes
 are keyed by display instance so a late scan does not apply them to unrelated monitors; a panel
-that leaves the monitor list mid-write still reports its completion.
+that leaves the monitor list mid-write still reports its completion, with the level of a display
+that is present so the popup re-syncs. A request that reaches no display and has no pending panel
+is reported as unanswered, which releases the popup's pending-write state so later readings win.
 
 A WMI method's declared output signature decides whether a write result carries a status: some
 providers declare `WmiSetBrightness` void despite the documented `ReturnValue`, and a call without
-a COM error then counts as success.
+a COM error then counts as success. Only a missing `ReturnValue` property reads as void; any other
+inspection failure is reported as an error.
 
 The worker reports each display's achievable percentages to the popup (WMI level lists, DDC
 ranges rounded through the write conversion, every percent for HDR). Relative input — keyboard,

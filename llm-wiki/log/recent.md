@@ -1,5 +1,11 @@
 # Recent work
 
+- 2026-12-31: Addressed the second PR #1 review round: requests that reach no display are
+  reported as unanswered (releasing the popup's pending-write state), completions for displays
+  that disconnected mid-write re-sync the popup to a present display, and WMI output detection
+  distinguishes a missing ReturnValue from an inspection failure. The ignored WMI hardware tests
+  cannot run in the agent shell (DCOM access denied, identical on the previous commits); they
+  compile and pass unsandboxed.
 - 2026-12-31: Fixed the three remaining PR #1 review findings: WMI writes on providers that
   declare `WmiSetBrightness` void are no longer reported as failures; a popup reopen keeps the
   requested level while a write is in flight and applies its late completion; relative input
