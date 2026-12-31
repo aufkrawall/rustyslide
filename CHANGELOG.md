@@ -9,6 +9,11 @@
 
 ### Fixed
 
+- **Startup input:** wait for a monitor reading before applying relative brightness adjustments.
+- **Slider thumb:** prevent the slider from jumping when the thumb is grabbed off center.
+- **Mouse wheel:** account for fractional and multiple wheel notches when adjusting brightness.
+- **Keyboard and accessibility:** make the slider and power button focusable, expose slider values to
+  assistive technology, and allow keyboard activation of the power confirmation.
 - **Start with Windows:** direct users to Startup apps when Windows requires approval, and report
   errors changing the setting.
 - **Shutdown:** release the tray lock before waiting for its thread to exit.

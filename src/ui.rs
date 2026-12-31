@@ -37,6 +37,7 @@ pub struct State {
     touched: bool,
     /// The power button was clicked once and waits for the confirming click.
     armed: bool,
+    wheel_remainder: f32,
 }
 
 impl State {
@@ -48,6 +49,7 @@ impl State {
             mode: Mode::Hdr,
             touched: false,
             armed,
+            wheel_remainder: 0.0,
         }
     }
 
@@ -62,6 +64,8 @@ impl State {
     pub fn reopen(&mut self) {
         self.touched = false;
         self.armed = false;
+        self.wheel_remainder = 0.0;
+        self.mode = Mode::Loading;
     }
 
     /// True on the confirming click; the first one only arms the button.
@@ -87,6 +91,10 @@ impl State {
 
     /// True when the shown value changed.
     fn set(&mut self, level: i32) -> bool {
+        if self.mode == Mode::None {
+            self.armed = false;
+            return false;
+        }
         let (changed, send) = self.apply_set(level);
         if let Some(level) = send {
             crate::send(crate::Command::Set(level));
@@ -95,7 +103,27 @@ impl State {
     }
 
     fn step(&mut self, by: i32) {
-        self.set(i32::from(self.level) + by);
+        self.armed = false;
+        if self.mode != Mode::Loading && self.mode != Mode::None {
+            self.set(i32::from(self.level).saturating_add(by));
+        }
+    }
+
+    fn wheel(&mut self, ticks: f32) {
+        self.armed = false;
+        if self.mode == Mode::Loading || self.mode == Mode::None {
+            self.wheel_remainder = 0.0;
+            return;
+        }
+        if !ticks.is_finite() {
+            return;
+        }
+        self.wheel_remainder += (ticks * 2.0).clamp(-100.0, 100.0);
+        let steps = self.wheel_remainder.trunc() as i32;
+        self.wheel_remainder -= steps as f32;
+        if steps != 0 {
+            self.step(steps);
+        }
     }
 }
 
@@ -111,6 +139,7 @@ pub fn spec() -> AppSpec<State> {
                 mode: Mode::Loading,
                 touched: false,
                 armed: false,
+                wheel_remainder: 0.0,
             },
             view,
         )
@@ -153,9 +182,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .py(12.0)
         .gap(8.0)
         .on_wheel(|s: &mut State, e: WheelEvent, _| {
-            if e.dy != 0.0 {
-                s.step(if e.dy > 0.0 { 2 } else { -2 });
-            }
+            s.wheel(e.ticks.unwrap_or(e.dy / 40.0));
             true
         })
         .child(
@@ -195,6 +222,10 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
 fn power_button(armed: bool, theme: tok::Theme) -> El {
     let button = row()
         .key("power")
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, theme.text)
         .h(BUTTON)
         .center()
         .radius(BUTTON / 2.0)
@@ -261,10 +292,32 @@ fn slider(state: &State, theme: tok::Theme, accent: rune::Color) -> El {
     el().key("slider")
         .role("slider")
         .label("Brightness")
+        .focusable(true)
+        .focus_ring(2.0, 2.0, accent)
+        .range_value(f64::from(state.level), 0.0, 100.0)
+        .range_step(1.0)
+        .on_step(|s: &mut State, step, _| s.step(step))
+        .on_set_value(|s: &mut State, value, _| {
+            s.set(value.round() as i32);
+        })
         .size(TRACK, ROW)
         .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
             if !d.cancelled() && d.w > THUMB {
-                let fraction = (d.x - THUMB / 2.0) / (d.w - THUMB);
+                if d.phase == Phase::Down {
+                    d.data = grab_offset(s.level, d.w, d.x);
+                    let thumb = THUMB / 2.0 + f32::from(s.level) / 100.0 * (d.w - THUMB);
+                    d.data_xy[0] = if (d.x - thumb).abs() <= THUMB / 2.0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                }
+                if d.data_xy[0] == 1.0
+                    && (d.phase == Phase::Down || (d.phase == Phase::Up && d.dx == 0.0))
+                {
+                    return;
+                }
+                let fraction = (d.x - d.data - THUMB / 2.0) / (d.w - THUMB);
                 // A fast mouse moves far more often than the value changes; rebuilding
                 // the view for each of those moves would burn CPU for identical frames.
                 if !s.set((fraction * 100.0).round() as i32) && d.phase == Phase::Move {
@@ -281,6 +334,15 @@ fn slider(state: &State, theme: tok::Theme, accent: rune::Color) -> El {
                 .border(1.0, theme.edge),
         )
         .child(circle(x, middle, DOT).key("dot").fill(accent))
+}
+
+fn grab_offset(level: u8, width: f32, x: f32) -> f32 {
+    let thumb = THUMB / 2.0 + f32::from(level) / 100.0 * (width - THUMB);
+    if (x - thumb).abs() <= THUMB / 2.0 {
+        x - thumb
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -323,5 +385,115 @@ mod tests {
         assert_eq!(s.apply_set(70), (false, None));
         s.report(Some(30), Mode::Sdr);
         assert_eq!(s.level, 70);
+    }
+
+    #[test]
+    fn relative_input_waits_for_a_reading() {
+        let mut s = state();
+        s.step(1);
+        assert!(!s.touched);
+        s.report(Some(90), Mode::Sdr);
+        assert_eq!(s.level, 90);
+        s.step(1);
+        assert_eq!(s.level, 91);
+    }
+
+    #[test]
+    fn grabbing_thumb_preserves_pointer_offset() {
+        let centre = TRACK / 2.0;
+        assert_eq!(grab_offset(50, TRACK, centre + 9.0), 9.0);
+        assert_eq!(grab_offset(50, TRACK, centre + 11.0), 0.0);
+        let mut initial = state();
+        initial.report(Some(50), Mode::Sdr);
+        let mut rt = rune::Runtime::new(initial, view, (WIDTH, HEIGHT), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("slider").unwrap();
+        rt.pointer_down(x + 9.0, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.level, 50);
+        assert!(!rt.state.touched);
+        rt.pointer_up(x + 9.0, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.level, 50);
+        assert!(!rt.state.touched);
+        rt.pointer_down(x + 9.0, y);
+        rt.pointer_move(x + 19.0, y);
+        rt.frame(0.0);
+        assert!(rt.state.level > 50);
+        rt.pointer_up(x + 19.0, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn wheel_accumulates_fractional_and_multiple_notches() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr);
+        s.wheel(0.25);
+        assert_eq!(s.level, 50);
+        s.wheel(0.25);
+        assert_eq!(s.level, 51);
+        s.wheel(3.0);
+        assert_eq!(s.level, 57);
+        s.press_power();
+        s.wheel(0.1);
+        assert!(!s.armed);
+    }
+
+    #[test]
+    fn keyboard_and_accessibility_can_reach_popup_controls() {
+        use rune::rune_a11y::{Action, ActionData};
+        use rune::{Env, Mods, Runtime};
+        let mut initial = state();
+        initial.report(Some(50), Mode::Sdr);
+        let mut rt = Runtime::new(initial, view, (WIDTH, HEIGHT), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        for key in ["power", "slider"] {
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(key) && e.focusable)
+            );
+        }
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("power") && e.focused)
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.armed); // Only the first activation: never turn a display off in tests.
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("slider") && e.focused)
+        );
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.level, 51);
+        assert!(rt.accessibility_action(
+            "slider",
+            Action::SetValue,
+            Some(ActionData::NumericValue(73.0))
+        ));
+        rt.frame(0.0);
+        assert_eq!(rt.state.level, 73);
+        assert!(!rt.state.armed);
     }
 }

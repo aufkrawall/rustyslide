@@ -131,6 +131,7 @@ dependencies = [
  "libc",
  "procwatch",
  "raw-window-handle",
+ "rune-a11y",
  "rune-core",
  "rune-cpu-boot",
  "rune-devtools",
@@ -161,6 +162,18 @@ dependencies = [
  "rune-window",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "rune-a11y"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719eaece0c7f59e#81b29cf922b81c9cfa07af142719eaece0c7f59e"
+dependencies = [
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-text-types",
+ "rune-win32",
 ]
 
 [[package]]
@@ -195,6 +208,15 @@ dependencies = [
  "rune-image",
  "rune-paint",
  "rune-text",
+]
+
+[[package]]
+name = "rune-dbus"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719eaece0c7f59e#81b29cf922b81c9cfa07af142719eaece0c7f59e"
+dependencies = [
+ "libc",
+ "rune-core",
 ]
 
 [[package]]
@@ -245,6 +267,7 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719eaece0c7f59e#81b29cf922b81c9cfa07af142719eaece0c7f59e"
 dependencies = [
  "procwatch",
+ "rune-a11y",
  "rune-core",
  "rune-edit",
  "rune-image",
@@ -299,6 +322,7 @@ dependencies = [
  "libc",
  "procwatch",
  "raw-window-handle",
+ "rune-a11y",
  "rune-core",
  "rune-cpu-boot",
  "rune-el",
@@ -436,6 +460,7 @@ source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719
 dependencies = [
  "bytemuck",
  "procwatch",
+ "rune-a11y",
  "rune-core",
  "rune-edit",
  "rune-el",
@@ -456,6 +481,7 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=81b29cf922b81c9cfa07af142719eaece0c7f59e#81b29cf922b81c9cfa07af142719eaece0c7f59e"
 dependencies = [
  "procwatch",
+ "rune-a11y",
  "rune-core",
  "rune-el",
  "rune-json",
