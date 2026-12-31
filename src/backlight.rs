@@ -109,18 +109,36 @@ impl Provider for WmiProvider {
             .ok_or("WMI brightness method unavailable")?;
         let reply = method
             .call(&BSTR::from(path), &brightness_args(level))
-            .map_err(|e| format!("WMI call failed ({:?})", e.code()))?
-            .ok_or("WMI brightness method returned no result")?;
-        let status = u32::try_from(
-            &get(&reply, "ReturnValue")
-                .map_err(|e| format!("WMI result unavailable ({:?})", e.code()))?,
-        )
-        .map_err(|e| format!("invalid WMI result ({:?})", e.code()))?;
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(format!("WMI brightness status {status}"))
-        }
+            .map_err(|e| format!("WMI call failed ({:?})", e.code()))?;
+        // Only a declared output carries a status; a void method succeeds with the call itself.
+        let status = method.returns_value.then(|| {
+            reply
+                .as_ref()
+                .ok_or_else(|| "WMI brightness method returned no result".to_owned())
+                .and_then(|reply| {
+                    let value = get(reply, "ReturnValue")
+                        .map_err(|e| format!("WMI result unavailable ({:?})", e.code()))?;
+                    u32::try_from(&value)
+                        .map_err(|e| format!("invalid WMI result ({:?})", e.code()))
+                })
+        });
+        write_outcome(method.returns_value, status)
+    }
+}
+
+/// The outcome of a brightness write. Microsoft documents a numeric `ReturnValue`, but the
+/// installed provider can declare the method void; a call without a COM error then succeeded
+/// and there is no status to read.
+fn write_outcome(
+    returns_value: bool,
+    status: Option<std::result::Result<u32, String>>,
+) -> std::result::Result<(), String> {
+    match (returns_value, status) {
+        (false, _) => Ok(()),
+        (true, Some(Ok(0))) => Ok(()),
+        (true, Some(Ok(status))) => Err(format!("WMI brightness status {status}")),
+        (true, Some(Err(error))) => Err(error),
+        (true, None) => Err("WMI brightness method returned no result".to_owned()),
     }
 }
 
@@ -395,8 +413,8 @@ impl Wmi {
     }
 
     fn method(&self, class: &str, name: &str) -> Result<Method> {
-        let (mut definition, mut parameters) = (None, None);
-        // SAFETY: valid out-parameters; the output signature is optional.
+        let (mut definition, mut parameters, mut output) = (None, None, None);
+        // SAFETY: valid out-parameters; both signatures are optional.
         unsafe {
             self.services.GetObject(
                 &BSTR::from(class),
@@ -409,13 +427,23 @@ impl Wmi {
                 &HSTRING::from(name),
                 0,
                 &mut parameters,
-                null_mut(),
+                &mut output,
             )?;
         }
+        let parameters = parameters.ok_or_else(Error::empty)?;
+        // Microsoft documents a numeric `ReturnValue`, but a provider can declare the method
+        // void; only a declared output is read back after a call.
+        let returns_value = output.is_some_and(|output| {
+            // SAFETY: plain COM call; the instance outlives the property read.
+            unsafe { output.SpawnInstance(0) }
+                .and_then(|instance| get(&instance, "ReturnValue"))
+                .is_ok()
+        });
         Ok(Method {
             services: self.services.clone(),
             name: BSTR::from(name),
-            parameters: parameters.ok_or_else(Error::empty)?,
+            parameters,
+            returns_value,
         })
     }
 }
@@ -433,6 +461,8 @@ struct Method {
     services: IWbemServices,
     name: BSTR,
     parameters: IWbemClassObject,
+    /// Whether the method declares a `ReturnValue` output to check after a call.
+    returns_value: bool,
 }
 
 impl Method {
@@ -647,6 +677,26 @@ mod tests {
     }
 
     #[test]
+    fn a_void_method_write_succeeds_without_a_return_value() {
+        // The installed provider can declare WmiSetBrightness void despite the documented
+        // signature; a call without a COM error then succeeded.
+        assert_eq!(write_outcome(false, None), Ok(()));
+        assert_eq!(write_outcome(true, Some(Ok(0))), Ok(()));
+        assert_eq!(
+            write_outcome(true, Some(Ok(5))),
+            Err("WMI brightness status 5".to_owned())
+        );
+        assert_eq!(
+            write_outcome(true, None),
+            Err("WMI brightness method returned no result".to_owned())
+        );
+        assert_eq!(
+            write_outcome(true, Some(Err("WMI result unavailable".to_owned()))),
+            Err("WMI result unavailable".to_owned())
+        );
+    }
+
+    #[test]
     fn a_query_timeout_is_an_error() {
         assert!(check_next(HRESULT(WBEM_S_TIMEDOUT.0)).is_err());
         assert!(check_next(HRESULT(WBEM_S_FALSE.0)).is_ok(), "end of rows");
@@ -707,6 +757,36 @@ mod tests {
             42
         );
         assert_eq!(u32::try_from(&get(&input, "Timeout").unwrap()).unwrap(), 1);
+        // The detected output must match an independent probe of the method definition.
+        let (mut definition, mut output) = (None, None);
+        // SAFETY: valid out-parameters.
+        unsafe {
+            wmi.services
+                .GetObject(
+                    &BSTR::from("WmiMonitorBrightnessMethods"),
+                    WBEM_GENERIC_FLAG_TYPE(0),
+                    None,
+                    Some(&mut definition),
+                    None,
+                )
+                .unwrap();
+            definition
+                .unwrap()
+                .GetMethod(
+                    &HSTRING::from("WmiSetBrightness"),
+                    0,
+                    null_mut(),
+                    &mut output,
+                )
+                .unwrap();
+        }
+        let declared = output.is_some_and(|output| {
+            // SAFETY: plain COM call; the instance outlives the property read.
+            unsafe { output.SpawnInstance(0) }
+                .and_then(|instance| get(&instance, "ReturnValue"))
+                .is_ok()
+        });
+        assert_eq!(method.returns_value, declared);
     }
 
     /// Exercises the same query, method-call and array code as a laptop panel, but only reads the

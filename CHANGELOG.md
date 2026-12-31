@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- **WMI brightness writes:** a provider that declares `WmiSetBrightness` without the documented
+  return value no longer reports successful laptop-panel writes as failures.
 - **Brightness writes:** report failed DDC, HDR, and WMI writes and show supported laptop-panel
   brightness steps instead of assuming every requested value was applied.
 - **Delayed laptop panels:** retain pending changes across popup refreshes and apply them only to the
