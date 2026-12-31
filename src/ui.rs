@@ -675,6 +675,24 @@ mod tests {
     }
 
     #[test]
+    fn a_gone_displays_completion_resyncs_to_a_present_display() {
+        let mut s = state();
+        s.report(Some(50), Mode::Sdr, vec![]);
+        s.set(100);
+        let revision = s.revision;
+        // The display is replaced mid-write; the refresh read must not win while the write is
+        // still in flight.
+        s.topology_changed(revision);
+        s.report(Some(30), Mode::Sdr, vec![]);
+        assert_eq!(s.level, 100);
+        // The gone display's completion re-syncs the popup to the display that is present.
+        s.write_result(revision, Some(30), false);
+        assert_eq!(s.level, 30);
+        s.step(-1);
+        assert_eq!(s.level, 29);
+    }
+
+    #[test]
     fn keyboard_and_accessibility_can_reach_popup_controls() {
         use rune::rune_a11y::{Action, ActionData};
         use rune::{Env, Mods, Runtime};

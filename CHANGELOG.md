@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- **Display disconnect mid-write:** when a written display disappears before its write
+  completes, the popup re-syncs to a display that is present instead of keeping the
+  disconnected display's requested level.
 - **Requests without a display:** a brightness request that reaches no available display is
   reported as unanswered instead of leaving the popup waiting, so later readings are no longer
   ignored.

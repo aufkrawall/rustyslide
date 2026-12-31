@@ -382,9 +382,11 @@ fn brightness_worker(commands: Receiver<Command>) {
                         }
                     }
                 } else if latest {
-                    // The panel left the monitor list while its write was in flight; the
-                    // popup still learns the outcome so it cannot wait for it forever.
-                    notify_write(revision, None, result.is_err());
+                    // The panel left the monitor list while its write was in flight; report the
+                    // level of a display that is present so the popup re-syncs instead of
+                    // keeping the gone panel's requested level.
+                    let (level, failed) = gone_panel_notice(&monitors, &result);
+                    notify_write(revision, level, failed);
                 }
             }
             // A display can change before its window notification reaches us. Never write using
@@ -450,6 +452,15 @@ fn brightness_worker(commands: Receiver<Command>) {
             }
         }
     }
+}
+
+/// The notice for a completed write whose panel is no longer present: the level of a display
+/// that is actually there (none when all displays are gone), and whether the write failed.
+fn gone_panel_notice(
+    monitors: &[display::Monitor],
+    result: &Result<u8, String>,
+) -> (Option<u8>, bool) {
+    (monitors.first().map(|m| m.level), result.is_err())
 }
 
 /// Applies a request to every present monitor and remembers it for pending panels. Returns the
@@ -621,6 +632,19 @@ mod tests {
         assert_eq!(
             deferred.finish(["panel".into()]),
             vec![("panel".into(), (100, 8))]
+        );
+    }
+
+    #[test]
+    fn a_gone_panels_completion_reports_a_present_display() {
+        assert_eq!(gone_panel_notice(&[], &Ok(100)), (None, false));
+        assert_eq!(
+            gone_panel_notice(&[display::fake_monitor(30)], &Ok(100)),
+            (Some(30), false)
+        );
+        assert_eq!(
+            gone_panel_notice(&[display::fake_monitor(30)], &Err("write failed".into())),
+            (Some(30), true)
         );
     }
 

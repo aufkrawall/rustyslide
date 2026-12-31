@@ -640,6 +640,21 @@ fn diagnostic(counter: &AtomicUsize, message: &str) {
     unsafe { OutputDebugStringW(text.as_ptr()) };
 }
 
+/// A monitor for tests that must not touch real hardware.
+#[cfg(test)]
+pub(crate) fn fake_monitor(level: u8) -> Monitor {
+    Monitor {
+        target: Target::Hdr {
+            adapter: LUID {
+                LowPart: 0,
+                HighPart: 0,
+            },
+            id: 0,
+        },
+        level,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
