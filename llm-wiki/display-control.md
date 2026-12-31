@@ -8,7 +8,9 @@ keeps the requested level against reads taken before the write took effect. Pend
 are keyed by display instance so a late scan does not apply them to unrelated monitors; a panel
 that leaves the monitor list mid-write still reports its completion, with the level of a display
 that is present so the popup re-syncs. A request that reaches no display and has no pending panel
-is reported as unanswered, which releases the popup's pending-write state so later readings win.
+is reported as unanswered, which releases the popup's pending-write state so later readings win;
+so is a deferred request whose panel never materializes, unless another display or deferred write
+answered that revision.
 
 A WMI method's declared output signature decides whether a write result carries a status: some
 providers declare `WmiSetBrightness` void despite the documented `ReturnValue`, and a call without

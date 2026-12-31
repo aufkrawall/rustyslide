@@ -1,5 +1,8 @@
 # Recent work
 
+- 2026-12-31: Third PR #1 review round: deferred requests whose panel never materializes are now
+  reported as unanswered (unless another display or deferred write answered that revision), so
+  the popup stops ignoring readings after a disconnect during a delayed WMI scan.
 - 2026-12-31: Addressed the second PR #1 review round: requests that reach no display are
   reported as unanswered (releasing the popup's pending-write state), completions for displays
   that disconnected mid-write re-sync the popup to a present display, and WMI output detection
