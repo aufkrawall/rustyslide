@@ -7,6 +7,7 @@ pub mod backlight;
 
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Devices::Display::*;
@@ -23,6 +24,7 @@ const SET_SDR_WHITE_LEVEL: i32 = -18;
 /// `DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2` (Windows 11 24H2).
 const GET_ADVANCED_COLOR_INFO_2: i32 = 15;
 const COLOR_MODE_HDR: u32 = 2;
+static AMBIGUOUS_GROUPS: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 struct AdvancedColorInfo2 {
@@ -127,10 +129,12 @@ pub struct ActivePath {
     id: u32,
     /// PnP instance of the display, empty if unknown.
     pub instance: String,
+    friendly_name: String,
     /// Connected like a laptop panel.
     internal: bool,
     /// SDR content brightness, if the display is in HDR mode.
     hdr_level: Option<u8>,
+    hdr: bool,
 }
 
 pub fn active_paths() -> Vec<ActivePath> {
@@ -191,11 +195,14 @@ pub fn active_paths() -> Vec<ActivePath> {
                 return None;
             }
             let (adapter, id) = (path.targetInfo.adapterId, path.targetInfo.id);
+            let hdr = is_hdr(adapter, id);
+            let (instance, friendly_name) = target_identity(adapter, id);
             Some(ActivePath {
                 gdi_name: source.viewGdiDeviceName,
                 adapter,
                 id,
-                instance: instance(adapter, id),
+                instance,
+                friendly_name,
                 internal: matches!(
                     path.targetInfo.outputTechnology,
                     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
@@ -203,13 +210,14 @@ pub fn active_paths() -> Vec<ActivePath> {
                         | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
                         | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
                 ),
-                hdr_level: hdr_level(adapter, id),
+                hdr_level: hdr.then(|| hdr_level(adapter, id)).flatten(),
+                hdr,
             })
         })
         .collect()
 }
 
-fn instance(adapter: LUID, id: u32) -> String {
+fn target_identity(adapter: LUID, id: u32) -> (String, String) {
     // SAFETY: POD, filled in below.
     let mut target: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { zeroed() };
     target.header = header(
@@ -220,18 +228,21 @@ fn instance(adapter: LUID, id: u32) -> String {
     );
     // SAFETY: the header's size matches its struct.
     if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
-        return String::new();
+        return (String::new(), String::new());
     }
     let path = &target.monitorDevicePath;
     let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-    backlight::instance_from_device_path(&String::from_utf16_lossy(&path[..len]))
+    let instance = backlight::instance_from_device_path(&String::from_utf16_lossy(&path[..len]));
+    (instance, wide_text(&target.monitorFriendlyDeviceName))
+}
+
+fn wide_text(value: &[u16]) -> String {
+    let len = value.iter().position(|&c| c == 0).unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..len])
 }
 
 /// The SDR content brightness of a display in HDR mode.
 fn hdr_level(adapter: LUID, id: u32) -> Option<u8> {
-    if !is_hdr(adapter, id) {
-        return None;
-    }
     // SAFETY: POD, filled in below.
     let mut white: DISPLAYCONFIG_SDR_WHITE_LEVEL = unsafe { zeroed() };
     white.header = header(
@@ -289,6 +300,27 @@ unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data:
     1
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    Panel(usize),
+    PendingPanel,
+    Hdr(u8),
+    UnreadableHdr,
+    Ddc,
+}
+
+fn route(panel: Option<usize>, pending_internal: bool, hdr: bool, hdr_level: Option<u8>) -> Route {
+    if let Some(index) = panel {
+        Route::Panel(index)
+    } else if pending_internal {
+        Route::PendingPanel
+    } else if hdr {
+        hdr_level.map_or(Route::UnreadableHdr, Route::Hdr)
+    } else {
+        Route::Ddc
+    }
+}
+
 /// Every monitor whose brightness can be driven, with its current level. Slow (DDC/CI reads take
 /// tens of milliseconds), so call off the UI thread.
 ///
@@ -321,45 +353,65 @@ pub fn enumerate(panel_wait: Duration, on_late: fn()) -> Vec<Monitor> {
         if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
             continue;
         }
-        let mut handled = 0;
+        let mut handled = Vec::new();
         let shown: Vec<_> = paths
             .iter()
             .filter(|p| p.gdi_name == info.szDevice)
             .collect();
         for path in &shown {
-            if !path.instance.is_empty()
-                && let Some(i) = panels.iter().position(|p| p.instance == path.instance)
-            {
-                let panel = panels.swap_remove(i);
-                out.push(Monitor {
-                    level: panel.level,
-                    target: Target::Backlight(panel),
-                });
-                handled += 1;
-            } else if panels_pending && path.internal {
-                // Its backlight may still turn up; do not move the SDR content brightness instead.
-                handled += 1;
-            } else if let Some(level) = path.hdr_level {
-                out.push(Monitor {
-                    target: Target::Hdr {
-                        adapter: path.adapter,
-                        id: path.id,
-                    },
-                    level,
-                });
-                handled += 1;
+            let panel = (!path.instance.is_empty())
+                .then(|| panels.iter().position(|p| p.instance == path.instance))
+                .flatten();
+            match route(
+                panel,
+                panels_pending && path.internal,
+                path.hdr,
+                path.hdr_level,
+            ) {
+                Route::Panel(i) => {
+                    let panel = panels.swap_remove(i);
+                    out.push(Monitor {
+                        level: panel.level,
+                        target: Target::Backlight(panel),
+                    });
+                    handled.push(true);
+                }
+                Route::PendingPanel => handled.push(true),
+                Route::Hdr(level) => {
+                    out.push(Monitor {
+                        target: Target::Hdr {
+                            adapter: path.adapter,
+                            id: path.id,
+                        },
+                        level,
+                    });
+                    handled.push(true);
+                }
+                Route::UnreadableHdr => handled.push(true),
+                Route::Ddc => handled.push(false),
             }
         }
         // DDC/CI covers what is left, such as an external monitor mirroring a laptop panel
         // or an SDR monitor mirroring an HDR display.
-        if shown.is_empty() || handled < shown.len() {
-            out.extend(ddc_monitors(monitor));
+        if shown.is_empty() || handled.contains(&false) {
+            let mapping = if handled.iter().any(|&v| v) {
+                Some(
+                    shown
+                        .iter()
+                        .zip(&handled)
+                        .map(|(p, &h)| (p.friendly_name.as_str(), h))
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            out.extend(ddc_monitors(monitor, mapping.as_deref()));
         }
     }
     out
 }
 
-fn ddc_monitors(monitor: HMONITOR) -> Vec<Monitor> {
+fn ddc_monitors(monitor: HMONITOR, mapping: Option<&[(&str, bool)]>) -> Vec<Monitor> {
     let mut count = 0;
     // SAFETY: plain out-parameter.
     if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) } == 0 || count == 0 {
@@ -371,9 +423,32 @@ fn ddc_monitors(monitor: HMONITOR) -> Vec<Monitor> {
     if unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, count, physical.as_mut_ptr()) } == 0 {
         return Vec::new();
     }
+    let descriptions: Vec<_> = physical
+        .iter()
+        .map(|p| {
+            let description = p.szPhysicalMonitorDescription;
+            wide_text(&description)
+        })
+        .collect();
+    let allowed = mapping.map(|paths| match_physical_targets(paths, &descriptions));
+    if allowed
+        .as_ref()
+        .is_some_and(|v| v.iter().any(|x| x.is_none()))
+    {
+        diagnostic(
+            &AMBIGUOUS_GROUPS,
+            "ambiguous mirrored monitors; skipping unmatched DDC targets",
+        );
+    }
     physical
         .into_iter()
-        .filter_map(|handle| {
+        .enumerate()
+        .filter_map(|(index, handle)| {
+            if allowed.as_ref().is_some_and(|a| a[index] != Some(true)) {
+                // SAFETY: opened above and not kept.
+                unsafe { DestroyPhysicalMonitor(handle.hPhysicalMonitor) };
+                return None;
+            }
             let (mut current, mut max) = (0, 0);
             // DDC/CI replies are flaky; one retry covers the usual transient failure.
             let ok = (0..2).any(|_| {
@@ -401,6 +476,47 @@ fn ddc_monitors(monitor: HMONITOR) -> Vec<Monitor> {
         .collect()
 }
 
+/// A mixed clone group must be identified unambiguously before DDC can be used.
+/// `handled` means that HDR or WMI already owns the corresponding target.
+fn match_physical_targets(paths: &[(&str, bool)], descriptions: &[String]) -> Vec<Option<bool>> {
+    descriptions
+        .iter()
+        .map(|description| {
+            if description.is_empty()
+                || descriptions
+                    .iter()
+                    .filter(|d| d.eq_ignore_ascii_case(description))
+                    .count()
+                    != 1
+            {
+                return None;
+            }
+            let mut matches = paths
+                .iter()
+                .filter(|(name, _)| !name.is_empty() && name.eq_ignore_ascii_case(description));
+            let (_, handled) = matches.next()?;
+            if matches.next().is_some() {
+                None
+            } else {
+                Some(!handled)
+            }
+        })
+        .collect()
+}
+
+fn diagnostic(counter: &AtomicUsize, message: &str) {
+    use windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW;
+    let count = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if !count.is_power_of_two() {
+        return;
+    }
+    let text: Vec<u16> = format!("rustyslide: {message} (occurrence {count})\0")
+        .encode_utf16()
+        .collect();
+    // SAFETY: the string is NUL-terminated and lives through the call.
+    unsafe { OutputDebugStringW(text.as_ptr()) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +540,38 @@ mod tests {
         assert_eq!(ddc_to_percent(u32::MAX / 2, u32::MAX), 50);
         assert_eq!(percent_to_ddc(100, u32::MAX), u32::MAX);
         assert_eq!(percent_to_ddc(50, 100), 50);
+    }
+
+    #[test]
+    fn unreadable_hdr_never_falls_through_to_ddc() {
+        assert_eq!(route(None, false, true, None), Route::UnreadableHdr);
+        assert_eq!(route(None, false, true, Some(40)), Route::Hdr(40));
+        assert_eq!(route(None, false, false, None), Route::Ddc);
+        assert_eq!(route(Some(2), false, true, None), Route::Panel(2));
+        assert_eq!(route(None, true, true, None), Route::PendingPanel);
+    }
+
+    #[test]
+    fn mirrored_targets_never_duplicate_hdr_or_panel_writes() {
+        let paths = [("Laptop panel", true), ("External display", false)];
+        let descriptions = vec!["External display".into(), "Laptop panel".into()];
+        assert_eq!(
+            match_physical_targets(&paths, &descriptions),
+            vec![Some(true), Some(false)]
+        );
+    }
+
+    #[test]
+    fn ambiguous_mirrored_targets_are_not_written() {
+        let paths = [("Same display", true), ("Same display", false)];
+        let descriptions = vec!["Same display".into(), "Same display".into()];
+        assert_eq!(
+            match_physical_targets(&paths, &descriptions),
+            vec![None, None]
+        );
+        assert_eq!(
+            match_physical_targets(&[("HDR", true), ("SDR", false)], &["Unknown".into()]),
+            vec![None]
+        );
     }
 }

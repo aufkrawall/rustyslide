@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- **Mirrored displays:** avoid duplicate DDC writes to displays already controlled through HDR or WMI;
+  skip ambiguous physical-monitor matches rather than guessing.
+- **HDR detection:** avoid falling back to DDC/CI for an HDR display when its white-level read fails.
 - **Startup input:** wait for a monitor reading before applying relative brightness adjustments.
 - **Slider thumb:** prevent the slider from jumping when the thumb is grabbed off center.
 - **Mouse wheel:** account for fractional and multiple wheel notches when adjusting brightness.
