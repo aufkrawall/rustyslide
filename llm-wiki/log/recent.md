@@ -1,5 +1,11 @@
 # Recent work
 
+- 2026-12-31: Fixed the three remaining PR #1 review findings: WMI writes on providers that
+  declare `WmiSetBrightness` void are no longer reported as failures; a popup reopen keeps the
+  requested level while a write is in flight and applies its late completion; relative input
+  moves between a display's supported brightness steps. Verified with a from-source build in a
+  fresh target dir (`CARGO_TARGET_DIR=target/verify`): the default `target/` served a stale
+  prebuilt test binary that did not match the source, so its `cargo test` output is untrustworthy.
 - 2026-12-31: Reworked display write completion, delayed WMI panel handling, mirrored target
   selection, popup input/accessibility, display notifications, and release checks. Automated
   coverage includes fake WMI failures, target routing, UI input, and hidden-window notifications.

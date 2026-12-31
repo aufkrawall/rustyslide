@@ -2,8 +2,20 @@
 
 The brightness worker owns DDC and HDR handles, while a separate WMI thread handles laptop panels
 because a provider call can hang. WMI writes complete asynchronously; only successful completions
-update the cached level, and the UI ignores completions for superseded requests. Pending panel
-changes are keyed by display instance so a late scan does not apply them to unrelated monitors.
+update the cached level, and the UI ignores completions for superseded requests. A completion for
+the newest request still applies after a popup reopen, and while a write is in flight a reopen
+keeps the requested level against reads taken before the write took effect. Pending panel changes
+are keyed by display instance so a late scan does not apply them to unrelated monitors; a panel
+that leaves the monitor list mid-write still reports its completion.
+
+A WMI method's declared output signature decides whether a write result carries a status: some
+providers declare `WmiSetBrightness` void despite the documented `ReturnValue`, and a call without
+a COM error then counts as success.
+
+The worker reports each display's achievable percentages to the popup (WMI level lists, DDC
+ranges rounded through the write conversion, every percent for HDR). Relative input — keyboard,
+wheel, accessibility steps — moves between those supported levels on coarse displays instead of
+requesting values that snap back.
 
 Display notifications request a worker refresh, and the worker compares the active topology and
 HDR modes before writing. A failed HDR white-level read does not by itself select DDC control.
